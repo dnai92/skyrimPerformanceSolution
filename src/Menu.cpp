@@ -735,17 +735,19 @@ namespace Menu
 			MenuApi::SeparatorText(T("Upper limit (always applies)", "Obergrenze (gilt immer)"));
 			{
 				// Obergrenze: 1K / 2K / 4K / 8K / keine (Regler ueber den Index, Anzeige als Text)
-				static constexpr float kCaps[] = { 1024.0f, 2048.0f, 4096.0f, 8192.0f, 0.0f };
-				const char*            names[] = { "1K", "2K", "4K", "8K", T("unlimited", "unbegrenzt") };
-				int                    idx = 4;
-				for (int i = 0; i < 4; ++i) {
+				// 256 und 512 seit 1.0.76 (Wunsch auf Nexus: schwache Grafikkarten / Steam Deck)
+				static constexpr float kCaps[] = { 256.0f, 512.0f, 1024.0f, 2048.0f, 4096.0f, 8192.0f, 0.0f };
+				constexpr int          kUnlimited = 6;
+				const char*            names[] = { "256", "512", "1K", "2K", "4K", "8K", T("unlimited", "unbegrenzt") };
+				int                    idx = kUnlimited;
+				for (int i = 0; i < kUnlimited; ++i) {
 					if (Config::textureStream.maxEdge == kCaps[i]) {
 						idx = i;
 					}
 				}
 				float v = static_cast<float>(idx);
-				if (MenuApi::SliderFloat(T("Max. texture size##ts", "Max. Texturgröße##ts"), &v, 0.0f, 4.0f, names[idx])) {
-					Config::textureStream.maxEdge = kCaps[std::clamp(static_cast<int>(std::lround(v)), 0, 4)];
+				if (MenuApi::SliderFloat(T("Max. texture size##ts", "Max. Texturgröße##ts"), &v, 0.0f, static_cast<float>(kUnlimited), names[idx])) {
+					Config::textureStream.maxEdge = kCaps[std::clamp(static_cast<int>(std::lround(v)), 0, kUnlimited)];
 					Config::MarkDirty();
 				}
 				Tip(T("Upper limit for all streamed textures, near ones too, independent of VRAM usage. Applied right away and when textures load. Excluded paths and the character switches above still apply.",
@@ -874,8 +876,7 @@ namespace Menu
 		MenuApi::AddSectionItem(section + T("Texture streaming", "Textur-Streaming"), Tracked<RenderTextures>);
 		MenuApi::AddSectionItem(section + "Debug", Tracked<RenderDebugTextures>);
 		logger::info("Menu registered in SKSE Menu Framework (version {:.1f}, texture streaming only)", MenuApi::Version());
-		return;
-#endif
+#else
 		MenuApi::AddSectionItem(kSection + T("Overview", "Übersicht"), Tracked<RenderOverview>);
 		MenuApi::AddSectionItem(kSection + T("Shadows", "Schatten"), Tracked<RenderShadows>);
 		MenuApi::AddSectionItem(kSection + T("Texture streaming", "Textur-Streaming"), Tracked<RenderTextures>);
@@ -883,5 +884,6 @@ namespace Menu
 		MenuApi::AddSectionItem(kSection + T("Help with visual issues", "Hilfe bei Bildfehlern"), Tracked<RenderHelp>);
 		MenuApi::AddSectionItem(kSection + "Debug", Tracked<RenderDebug>);
 		logger::info("Menu registered in SKSE Menu Framework (version {:.1f})", MenuApi::Version());
+#endif
 	}
 }

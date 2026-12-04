@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(
 	SPS
-	VERSION 1.0.75
+	VERSION 1.0.76
 	LANGUAGES CXX
 )
 
@@ -46,6 +46,7 @@ add_commonlibsse_plugin(
 		src/EngineTimers.cpp
 		src/TextureStream.cpp
 		src/RenderLock.cpp
+		src/TexturesOnlyStubs.cpp
 		src/Menu.cpp
 		src/Config.cpp
 		src/DetourHelper.cpp
@@ -75,6 +76,12 @@ if(SPS_VR)
 endif()
 if(SPS_TEXTURES_ONLY)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE SPS_TEXTURES_ONLY=1)
+	# Code der anderen Funktionen gar nicht erst mitbauen (nicht nur nicht aufrufen): globale Initialisierungen hielten ihn sonst
+	# trotz /OPT:REF in der DLL. Kleinere DLL, weniger Angriffsflaeche fuer Virenscanner-Heuristiken (Nexus: Malwarebytes, 1.0.75)
+	set_source_files_properties(
+		src/InstancingAnalysis.cpp src/LightGather.cpp src/LightShadowCache.cpp src/EngineTimers.cpp src/GpuTimer.cpp
+		src/WaitProbe.cpp src/InstancedDraw.cpp src/Occlusion.cpp src/OcclusionGpu.cpp src/FarShadowGpu.cpp src/ShadowCulling.cpp
+		PROPERTIES HEADER_FILE_ONLY ON)
 endif()
 if(SPS_TRACY)
 	# nur lokal erreichbar, keine Broadcasts ins Netz (Profiling-Builds bleiben trotzdem privat)

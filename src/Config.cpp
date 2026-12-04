@@ -435,9 +435,18 @@ namespace Config
 		ts.safetyFactor = std::clamp(static_cast<float>(ini.GetDoubleValue("TextureStream", "fSafetyFactor", ts.safetyFactor)), 1.0f, 4.0f);
 		ts.minEdge = std::clamp(static_cast<float>(ini.GetDoubleValue("TextureStream", "fMinEdge", ts.minEdge)), 256.0f, 4096.0f);
 		ts.maxEdge = static_cast<float>(ini.GetDoubleValue("TextureStream", "fMaxEdge", ts.maxEdge));
-		// Nur die Menue-Stufen (1K/2K/4K/8K/unbegrenzt) - krumme Werte wirkten, das Menue zeigte aber "unbegrenzt"
-		if (ts.maxEdge != 0.0f && ts.maxEdge != 1024.0f && ts.maxEdge != 2048.0f && ts.maxEdge != 4096.0f && ts.maxEdge != 8192.0f) {
-			ts.maxEdge = ts.maxEdge < 1024.0f ? (ts.maxEdge > 0.0f ? 1024.0f : 0.0f) : ts.maxEdge < 2048.0f ? 1024.0f : ts.maxEdge < 4096.0f ? 2048.0f : ts.maxEdge < 8192.0f ? 4096.0f : 8192.0f;
+		// Nur die Menue-Stufen (256/512/1K/2K/4K/8K/unbegrenzt) - krumme Werte wirkten, das Menue zeigte aber "unbegrenzt".
+		// Auf die naechstkleinere Stufe (die Obergrenze wird nie ueberschritten), unter 256 auf 256.
+		if (ts.maxEdge > 0.0f) {
+			float snapped = 256.0f;
+			for (const float step : { 512.0f, 1024.0f, 2048.0f, 4096.0f, 8192.0f }) {
+				if (ts.maxEdge >= step) {
+					snapped = step;
+				}
+			}
+			ts.maxEdge = snapped;
+		} else {
+			ts.maxEdge = 0.0f;
 		}
 		ts.budgetMs = std::clamp(static_cast<float>(ini.GetDoubleValue("TextureStream", "fBudgetMs", ts.budgetMs)), 0.05f, 5.0f);
 		ts.exclude = ini.GetValue("TextureStream", "sExclude", ts.exclude.c_str());
