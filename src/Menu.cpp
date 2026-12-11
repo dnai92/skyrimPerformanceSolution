@@ -307,8 +307,12 @@ namespace Menu
 				T("Draws identical simple meshes in sun shadows with one draw call. Small gain. Takes effect after restarting the game. Switch off again if shadows or meshes flicker.", "Zeichnet gleiche einfache Objekte im Sonnenschatten in einem Durchgang. Kleiner Gewinn. Wirkt erst nach einem Neustart des Spiels. Bei flackernden Schatten oder Objekten wieder ausschalten."));
 			Toggle(T("Main view micro culling (optional)", "Winzige Objekte im Bild weglassen (optional)"), Config::mainViewCulling.enabled,
 				T("Tiny far objects are not drawn at all. They can pop in.", "Winzige ferne Objekte werden gar nicht gezeichnet. Sie können aufploppen."));
-			const bool farBlocked = Occlusion::BottledInstalled() && !Config::farShadowCache.allowWithBottled;
-			if (farBlocked) {
+			const bool farStagger = Occlusion::BottledStaggeredSunShadows();
+			const bool farBlocked = Occlusion::BottledBlocksFarCache();
+			if (farStagger) {
+				MenuApi::TextWrapped("%s", T("Far shadow cache paused: Staggered Sun Shadows in Bottled Shaders (HiZ Occlusion Culling) already redraws the far sun shadows only every few frames. Turn it off there to use this cache instead (checked again at the next loading screen).",
+												"Ferne Sonnenschatten pausiert: Staggered Sun Shadows in Bottled Shaders (HiZ Occlusion Culling) zeichnet die fernen Sonnenschatten bereits nur alle paar Bilder neu. Dort ausschalten, um stattdessen diesen Zwischenspeicher zu nutzen (wird beim nächsten Ladebildschirm neu geprüft)."));
+			} else if (farBlocked) {
 				MenuApi::TextWrapped("%s", T("Far shadow cache paused: Bottled Shaders is installed and has its own shadow optimizations. Allow it below to use both.",
 												"Ferne Sonnenschatten pausiert: Bottled Shaders ist installiert und hat eigene Schatten-Optimierungen. Unten erlauben, um beide zu nutzen."));
 			}
@@ -317,7 +321,7 @@ namespace Menu
 				T("Static objects (houses, rocks, trees) are drawn into the far sun shadows only when the sun or the view moves on; in between only characters and moving things are drawn. Outdoors this saves around 1,000 to 1,500 draw calls per frame and helps most on systems limited by draw calls. Far shadows shimmer less and follow the sun in small steps. Anniversary Edition only. Switch off if far shadows flicker or are missing.",
 					"Unbewegliche Objekte (Häuser, Felsen, Bäume) werden nur dann in die fernen Sonnenschatten gezeichnet, wenn Sonne oder Blick weiterwandern; dazwischen nur Figuren und Bewegliches. Spart draußen etwa 1.000 bis 1.500 Draw Calls pro Frame und hilft vor allem Systemen, die an Draw Calls hängen. Ferne Schatten flimmern weniger und folgen der Sonne in kleinen Schritten. Nur Anniversary Edition. Ausschalten, falls ferne Schatten flackern oder fehlen."));
 			MenuApi::EndDisabled();
-			if (Occlusion::BottledInstalled()) {
+			if (Occlusion::BottledInstalled() && !farStagger) {
 				Toggle(T("Far shadow cache with Bottled Shaders anyway##far", "Ferne Sonnenschatten trotz Bottled Shaders zwischenspeichern##far"), Config::farShadowCache.allowWithBottled,
 					T("Only if far shadows look right with both. Default off.", "Nur, wenn ferne Schatten mit beiden richtig aussehen. Standard aus."));
 			}

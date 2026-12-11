@@ -1228,6 +1228,10 @@ namespace Occlusion
 		// SettingsDefault). Ihr Weglassen greift nur auf AE vor 1.7.99. Erkennung wie bei Faster Objects.
 		std::atomic<bool> g_bottledHiZ{ false };
 		std::atomic<bool> g_bottledInstalled{ false };  // Bottled Shaders geladen (unabhaengig von seiner HiZ-Verdeckung)
+		// "Staggered Sun Shadows" (HiZ-Seite, eigener Schalter staggeredSunShadows, Standard an - Bottled speichert nur
+		// Abweichungen): ferne Kaskaden nur alle paar Bilder neu, dazwischen alte Karte. Dieselbe Idee wie unser
+		// FarShadowCache - beide zusammen halten die ferne Kaskade doppelt fest, daher pausiert er dann immer.
+		std::atomic<bool> g_bottledStagger{ false };
 
 		std::optional<bool> JsonBool(const std::string& a_text, const char* a_key)
 		{
@@ -2106,11 +2110,11 @@ namespace Occlusion
 
 	void DetectOtherCullers() noexcept
 	{
-		bool on = false, installed = false;
+		bool on = false, installed = false, staggerOn = false;
 		try {
 			if (REX::W32::GetModuleHandleW(L"CommunityShaders.dll") && std::filesystem::exists("Data/Shaders/Features/HiZOcclusion.ini")) {
 				installed = true;
-				bool disabled = false, culling = true;
+				bool disabled = false, culling = true, stagger = true;
 				for (const char* path : { "Data/SKSE/Plugins/CommunityShaders/SettingsDefault.json", "Data/SKSE/Plugins/CommunityShaders/SettingsUser.json" }) {
 					std::ifstream f(path);
 					if (!f) {
@@ -2125,15 +2129,22 @@ namespace Occlusion
 					if (const auto v = JsonBool(text, "enableHiZCulling")) {
 						culling = *v;
 					}
+					if (const auto v = JsonBool(text, "staggeredSunShadows")) {
+						stagger = *v;
+					}
 				}
-				on = !disabled && culling && REL::Module::IsAE() && REL::Module::get().version() < REL::Version(1, 7, 99, 0);
+				const bool supported = REL::Module::IsAE() && REL::Module::get().version() < REL::Version(1, 7, 99, 0);
+				on = !disabled && culling && supported;
+				staggerOn = !disabled && stagger && supported;
 			}
 		} catch (...) {
 			on = false;
+			staggerOn = false;
 		}
 		static bool logged = false;
 		const bool  installChanged = installed != g_bottledInstalled.exchange(installed);
-		if (on != g_bottledHiZ.exchange(on) || installChanged || !logged) {
+		const bool  staggerChanged = staggerOn != g_bottledStagger.exchange(staggerOn);
+		if (on != g_bottledHiZ.exchange(on) || installChanged || staggerChanged || !logged) {
 			logged = true;
 			if (installed) {
 				logger::warn("[LightShadowCache] Bottled Shaders is installed - shadow cache for static lights {}", Config::lightShadowCache.allowWithBottled ?
@@ -2142,6 +2153,9 @@ namespace Occlusion
 			if (on) {
 				logger::warn("[Occlusion] Bottled Shaders HiZ Occlusion Culling is active - SPS {}", Config::occlAllowWithBottled.load() ?
 					"hides occluded objects anyway (bAllowWithBottledHiZ), both test every object" : "Hide occluded objects stays off (allow in the menu or with bAllowWithBottledHiZ)");
+			}
+			if (staggerOn && Config::farShadowCache.enabled) {
+				logger::warn("[FarShadowCache] Bottled Shaders Staggered Sun Shadows is on and already redraws the far sun cascades only every few frames - SPS far shadow cache paused (turn Staggered Sun Shadows off under HiZ Occlusion Culling in Bottled Shaders to use it)");
 			}
 			// Faster Objects (SkyrimPrecombines.dll) pausiert sein Hi-Z selbst, wenn unser Weglassen an ist - nur vermerken
 			if (REX::W32::GetModuleHandleW(L"SkyrimPrecombines.dll")) {
@@ -2153,4 +2167,10 @@ namespace Occlusion
 	bool BottledHiZActive() noexcept { return g_bottledHiZ.load(std::memory_order_relaxed); }
 	bool BottledInstalled() noexcept { return g_bottledInstalled.load(std::memory_order_relaxed); }
 	bool BottledBlocksLightCache() noexcept { return g_bottledInstalled.load(std::memory_order_relaxed) && !Config::lightShadowCache.allowWithBottled; }
+	bool BottledStaggeredSunShadows() noexcept { return g_bottledStagger.load(std::memory_order_relaxed); }
+	bool BottledBlocksFarCache() noexcept
+	{
+		return g_bottledStagger.load(std::memory_order_relaxed) ||
+		       (g_bottledInstalled.load(std::memory_order_relaxed) && !Config::farShadowCache.allowWithBottled);
+	}
 }

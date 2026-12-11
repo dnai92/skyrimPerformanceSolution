@@ -1886,8 +1886,9 @@ namespace ShadowCulling
 			f.decided = true;
 			FarMode     mode = FarMode::kNormal;
 			const auto& descs = a_light->GetRuntimeData().shadowmapDescriptors;
-			// Bottled Shaders: eigene Schatten-Optimierungen, wie beim Licht-Cache nur auf ausdrueckliche Erlaubnis (Review 1.0.69)
-			const bool  bottledBlock = Occlusion::BottledInstalled() && !Config::farShadowCache.allowWithBottled;
+			// Bottled Shaders: eigene Schatten-Optimierungen, wie beim Licht-Cache nur auf ausdrueckliche Erlaubnis (Review 1.0.69);
+			// mit Bottleds Staggered Sun Shadows immer aus (beide halten die ferne Kaskade fest)
+			const bool  bottledBlock = Occlusion::BottledBlocksFarCache();
 			const bool  on = Config::farShadowCache.enabled && !bottledBlock && Config::masterEnabled.load(std::memory_order_relaxed) && g_stable.valid && kFarCascade < descs.size();
 			const auto cam = on ? descs[kFarCascade].camera.get() : nullptr;
 			if (on && cam) {

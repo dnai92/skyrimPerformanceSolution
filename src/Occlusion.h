@@ -45,6 +45,10 @@ namespace Occlusion
 	bool BottledInstalled() noexcept;
 	// Schatten-Cache fester Lichter wegen Bottled Shaders aus (Flackern in Innenraeumen, nicht erlaubt)
 	bool BottledBlocksLightCache() noexcept;
+	// Bottled "Staggered Sun Shadows" an: haelt die fernen Sonnenkaskaden selbst fest
+	bool BottledStaggeredSunShadows() noexcept;
+	// FarShadowCache wegen Bottled aus: Staggered Sun Shadows an (immer) oder Bottled installiert und nicht erlaubt
+	bool BottledBlocksFarCache() noexcept;
 
 	// Debug: beim naechsten Frame das aktuelle Tiefenbild als Bild in den SKSE-Log-Ordner schreiben
 	void RequestDepthDump() noexcept;
