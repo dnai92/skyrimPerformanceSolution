@@ -199,11 +199,19 @@ namespace InstancingAnalysis
 			return r ? static_cast<void*>(r->GetRuntimeData().context) : nullptr;
 		}
 
+		// Spieler in einem Innenraum (Main-Thread setzt je Frame in OnFrame). Innen pausiert das Buendeln: Mods wie Dynamic
+		// Window Shadows (Bottled/Open Shaders) nutzen dort eine Innenraum-Sonne, deren Schattenkarte die Lichtstrahlen
+		// durch die Fenster formt - mit gebuendelten Schatten fehlten die Strahlen (Nexus 15.12.2026). Draussen bleibt alles gleich.
+		std::atomic<bool> g_inInterior{ false };
+
 		bool InstancingWanted() noexcept
 		{
 			const auto& cfg = Config::shadowInstancing;
 			// SE 1.5.97: Shader-/Konstantenpuffer-Interna nicht geprueft -> nie
 			if (!cfg.enabled || !Config::masterEnabled.load(std::memory_order_relaxed) || g_instInitFailed || !REL::Module::IsAE()) {
+				return false;
+			}
+			if (g_inInterior.load(std::memory_order_relaxed)) {
 				return false;
 			}
 			if (!InstancedDraw::Ready()) {
@@ -832,6 +840,14 @@ namespace InstancingAnalysis
 
 	void OnFrame()
 	{
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			const auto cell = player ? player->GetParentCell() : nullptr;
+			const bool inside = cell && cell->IsInteriorCell();
+			if (g_inInterior.exchange(inside, std::memory_order_relaxed) != inside && Config::shadowInstancing.enabled) {
+				logger::info("ShadowInstancing: {}", inside ? "paused in interiors (interior sun shadows stay with the engine)" : "active again (exterior)");
+			}
+		}
 		EndFrame();
 		EndFrame2();
 		if (++g_frameCounter % kReportFrames == 0) {

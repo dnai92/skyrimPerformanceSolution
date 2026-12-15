@@ -127,6 +127,24 @@ namespace Hooks
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
 
+#if !defined(SPS_TEXTURES_ONLY) && !defined(SPS_VR)
+		// Die Papyrus-Hooks messen nur Zeiten fuer das Analyse-Protokoll. Ohne Analyse bleiben sie weg: andere Mods, die
+		// IVirtualMachine::Update selbst hooken (Script Latency Fix NG), vertragen keinen zweiten Hook (Nexus 13.12.2026).
+		// Erst beim Einschalten der Analyse setzen - aus PlayerUpdate, also auf dem Main-Thread, der die VM auch aktualisiert.
+		void InstallVMHooksOnce()
+		{
+			static bool installed = false;
+			if (installed) {
+				return;
+			}
+			installed = true;
+			const auto& vmVtbl = RE::VTABLE_BSScript__Internal__VirtualMachine[0];
+			WriteVfunc<VMUpdate>(vmVtbl, 0x04, "VirtualMachine::Update");
+			WriteVfunc<VMUpdateTasklets>(vmVtbl, 0x05, "VirtualMachine::UpdateTasklets");
+			WriteVfunc<VMSetOverstressed>(vmVtbl, 0x06, "VirtualMachine::SetOverstressed");
+		}
+#endif
+
 		// Actor::Update (AD) auf PlayerCharacter - einmal pro Spiel-Frame -> Frame-Grenze
 		struct PlayerUpdate
 		{
@@ -142,6 +160,9 @@ namespace Hooks
 				// VR-Build: Textur-Streaming + Schatten-Culling einzelner Meshes (ruft ReloadIfChanged und TextureStream::OnFrame)
 				ShadowCulling::OnFrame();
 #else
+				if (Config::analysis.load(std::memory_order_relaxed)) {
+					InstallVMHooksOnce();
+				}
 				ShadowCulling::OnFrame();
 				InstancingAnalysis::OnFrame();
 				ReportEngineWaits();
@@ -295,11 +316,8 @@ namespace Hooks
 		// Spielcode geprueft (gleicher Code wie SE 1.5.97). Nur der Frame-Takt, keine Statistik-Hooks.
 		WriteVfunc<PlayerUpdate>(RE::VTABLE_PlayerCharacter[0], 0xAF, "PlayerCharacter::Update (VR)");
 #else
-		const auto& vmVtbl = RE::VTABLE_BSScript__Internal__VirtualMachine[0];
-		WriteVfunc<VMUpdate>(vmVtbl, 0x04, "VirtualMachine::Update");
-		WriteVfunc<VMUpdateTasklets>(vmVtbl, 0x05, "VirtualMachine::UpdateTasklets");
-		WriteVfunc<VMSetOverstressed>(vmVtbl, 0x06, "VirtualMachine::SetOverstressed");
-
+		// Papyrus-Hooks (VM Update/Tasklets/Overstressed) erst mit eingeschalteter Analyse, siehe InstallVMHooksOnce
+		logger::info("Papyrus VM hooks not installed (only with analysis logging)");
 		WriteVfunc<PlayerUpdate>(RE::VTABLE_PlayerCharacter[0], 0xAD, "PlayerCharacter::Update");
 		WriteVfunc<CharacterUpdate>(RE::VTABLE_Character[0], 0xAD, "Character::Update");
 #endif

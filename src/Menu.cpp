@@ -304,7 +304,7 @@ namespace Menu
 			MenuApi::SeparatorText(T("Optional (off by default)", "Optional (standardmäßig aus)"));
 			MenuApi::TextWrapped("%s", T("Off by default. Depending on your setup and mods they can help, switch them off again if something looks wrong.", "Standardmäßig aus. Je nach System und Mods können sie helfen, bei Bildfehlern wieder ausschalten."));
 			Toggle(T("Shadow instancing (optional)", "Gleiche Schatten bündeln (optional)"), Config::shadowInstancing.enabled,
-				T("Draws identical simple meshes in sun shadows with one draw call. Small gain. Takes effect after restarting the game. Switch off again if shadows or meshes flicker.", "Zeichnet gleiche einfache Objekte im Sonnenschatten in einem Durchgang. Kleiner Gewinn. Wirkt erst nach einem Neustart des Spiels. Bei flackernden Schatten oder Objekten wieder ausschalten."));
+				T("Draws identical simple meshes in sun shadows with one draw call. Small gain. Outdoors only (pauses in interiors). Takes effect after restarting the game. Switch off again if shadows or meshes flicker.", "Zeichnet gleiche einfache Objekte im Sonnenschatten in einem Durchgang. Kleiner Gewinn. Nur draußen (pausiert in Innenräumen). Wirkt erst nach einem Neustart des Spiels. Bei flackernden Schatten oder Objekten wieder ausschalten."));
 			Toggle(T("Main view micro culling (optional)", "Winzige Objekte im Bild weglassen (optional)"), Config::mainViewCulling.enabled,
 				T("Tiny far objects are not drawn at all. They can pop in.", "Winzige ferne Objekte werden gar nicht gezeichnet. Sie können aufploppen."));
 			const bool farStagger = Occlusion::BottledStaggeredSunShadows();
@@ -585,7 +585,7 @@ namespace Menu
 
 			MenuApi::SeparatorText(T("Shadow instancing (optional)", "Gleiche Schatten bündeln (optional)"));
 			Toggle(T("Enabled##inst", "Aktiv##inst"), Config::shadowInstancing.enabled,
-				T("Draws identical simple meshes in sun shadows with one draw call. Small gain, off by default. Takes effect after restarting the game. Switch off again if shadows or meshes flicker.", "Zeichnet gleiche einfache Objekte im Sonnenschatten in einem Durchgang. Kleiner Gewinn, standardmäßig aus. Wirkt erst nach einem Neustart des Spiels. Bei flackernden Schatten oder Objekten wieder ausschalten."));
+				T("Draws identical simple meshes in sun shadows with one draw call. Small gain, off by default. Outdoors only (pauses in interiors). Takes effect after restarting the game. Switch off again if shadows or meshes flicker.", "Zeichnet gleiche einfache Objekte im Sonnenschatten in einem Durchgang. Kleiner Gewinn, standardmäßig aus. Nur draußen (pausiert in Innenräumen). Wirkt erst nach einem Neustart des Spiels. Bei flackernden Schatten oder Objekten wieder ausschalten."));
 		}
 
 		void RenderLightsAndPruning()
