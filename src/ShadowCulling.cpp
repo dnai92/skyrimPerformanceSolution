@@ -457,6 +457,9 @@ namespace ShadowCulling
 		{
 			return Config::pointLightCulling.enabled && Config::masterEnabled.load(std::memory_order_relaxed);
 		}
+		// Spieler in einem Innenraum (Main-Thread je Frame): Fernschatten-Cache und Stabilisierung der fernen Kaskade pausieren.
+		// Innenraum-Sonnen (Dynamic Window Shadows, Window Shadows Ultimate mit Bottled/Open Shaders) flackerten mit dem Cache (Nexus 16.12.2026)
+		std::atomic<bool> g_interior{ false };
 		std::atomic<bool> g_pointCullAllowed{ true };  // false = Innenraum und dort nicht erlaubt  // Radius/Abstand zum Licht darueber -> Schatten immer behalten
 
 		// Punktlicht: Der Schatten auf einer Flaeche hinter dem Objekt ist um (Abstand Licht-Flaeche / Abstand Licht-Objekt)
@@ -1513,7 +1516,8 @@ namespace ShadowCulling
 
 		void StabilizeFarCascade(RE::BSShadowDirectionalLight* a_light) noexcept
 		{
-			if (!Config::farShadowCache.enabled || !Config::masterEnabled.load(std::memory_order_relaxed) || !LightShadowCache::DrawFilterReady()) {
+			if (!Config::farShadowCache.enabled || !Config::masterEnabled.load(std::memory_order_relaxed) || !LightShadowCache::DrawFilterReady() ||
+				g_interior.load(std::memory_order_relaxed)) {
 				g_stable.valid = false;
 				return;
 			}
@@ -1889,7 +1893,8 @@ namespace ShadowCulling
 			// Bottled Shaders: eigene Schatten-Optimierungen, wie beim Licht-Cache nur auf ausdrueckliche Erlaubnis (Review 1.0.69);
 			// mit Bottleds Staggered Sun Shadows immer aus (beide halten die ferne Kaskade fest)
 			const bool  bottledBlock = Occlusion::BottledBlocksFarCache();
-			const bool  on = Config::farShadowCache.enabled && !bottledBlock && Config::masterEnabled.load(std::memory_order_relaxed) && g_stable.valid && kFarCascade < descs.size();
+			const bool  on = Config::farShadowCache.enabled && !bottledBlock && !g_interior.load(std::memory_order_relaxed) && Config::masterEnabled.load(std::memory_order_relaxed) &&
+			                g_stable.valid && kFarCascade < descs.size();
 			const auto cam = on ? descs[kFarCascade].camera.get() : nullptr;
 			if (on && cam) {
 				const auto& d = descs[kFarCascade];
@@ -2373,7 +2378,11 @@ namespace ShadowCulling
 		{
 			const auto player = RE::PlayerCharacter::GetSingleton();
 			const auto cell = player ? player->GetParentCell() : nullptr;
-			g_pointCullAllowed.store(!cell || !cell->IsInteriorCell() || Config::pointLightInteriors.load(std::memory_order_relaxed), std::memory_order_relaxed);
+			const bool inside = cell && cell->IsInteriorCell();
+			g_pointCullAllowed.store(!inside || Config::pointLightInteriors.load(std::memory_order_relaxed), std::memory_order_relaxed);
+			if (g_interior.exchange(inside, std::memory_order_relaxed) != inside && Config::farShadowCache.enabled) {
+				logger::info("FarShadowCache: {}", inside ? "paused in interiors (interior sun shadows stay with the engine)" : "active again (exterior)");
+			}
 		}
 
 		std::array<const RE::NiCamera*, kSunCameraSlots> cameras{};
