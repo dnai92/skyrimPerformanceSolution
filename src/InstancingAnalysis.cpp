@@ -407,7 +407,7 @@ namespace InstancingAnalysis
 			}
 			if (!flushOK && !noFlush) {
 				static std::uint32_t logged = 0;
-				if (logged < 5) {
+				if (!g_instFlatGroups.empty() && logged < 5) {
 					++logged;
 					logger::warn("ShadowInstancing: instanced draw of {} instances failed - original draws restored", g_instFlat.size());
 				}
