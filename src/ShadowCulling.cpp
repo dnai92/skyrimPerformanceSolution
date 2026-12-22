@@ -1098,7 +1098,7 @@ namespace ShadowCulling
 					}
 					// Teile an Figuren (Waffen, Schilde, Trommel auf dem Ruecken) bewegen sich mit der Animation -> nie weglassen
 					if (Occlusion::CountMain(*a_geometry, a_accumulator, draws) && !BelongsToActorNode(a_geometry)) {
-						if (Config::occlDrawFilter.load(std::memory_order_relaxed) && MainDrawFilterReady()) {
+						if (MainDrawFilterReady()) {
 							Occlusion::MarkHidden(a_geometry);  // normal anmelden, erst beim Draw im Hauptbild weglassen
 						}
 						return passes;

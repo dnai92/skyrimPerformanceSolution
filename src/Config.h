@@ -27,10 +27,6 @@ namespace Config
 	// Bottled Shaders hat eine eigene HiZ-Verdeckung - beide zusammen pruefen jedes Objekt doppelt. Ist sie aktiv, bleibt
 	// unsere aus, ausser hier erlaubt.
 	inline std::atomic<bool>          occlAllowWithBottled{ false };
-	// Verdeckte Objekte erst beim einzelnen Draw des Hauptbilds weglassen (1.0.65). Bis 1.0.64 meldete SPS sie gar nicht erst
-	// beim Spiel an (leere Pass-Liste) - Verdacht auf den Licht-Absturz bei Markarth (Nexus). false = alter Weg (nur Vergleich)
-	inline std::atomic<bool>          occlDrawFilter{ true };
-
 	// Regel fuer das Kleinobjekt-Culling in einer Schattenkarte. Ein Mesh wird verworfen, wenn ALLE Bedingungen zutreffen.
 	struct CullRule
 	{

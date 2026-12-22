@@ -1360,9 +1360,8 @@ namespace Occlusion
 					if (log) logger::info("[Occlusion]     door {:08X} {} | activated {}, opened/closed {} | {:.0f} units from the player", id, st.name, st.activate, st.openClose, st.distance);
 				}
 			}
-			if (log) logger::info("[Occlusion]   hiding mode: {} | marked {:.0f}/frame, draws left out at draw time {:.0f}/frame, table full {}",
-				Config::occlDrawFilter.load() ? "draw filter" : "collection (old)", g_hiddenMarked.exchange(0) / frames, g_filterSkipped.exchange(0) / frames,
-				g_hiddenFull.exchange(0));
+			if (log) logger::info("[Occlusion]   hiding mode: draw filter | marked {:.0f}/frame, draws left out at draw time {:.0f}/frame, table full {}",
+				g_hiddenMarked.exchange(0) / frames, g_filterSkipped.exchange(0) / frames, g_hiddenFull.exchange(0));
 			{
 				std::scoped_lock l(g_sampleLock);
 				for (const auto& smp : g_samples) {

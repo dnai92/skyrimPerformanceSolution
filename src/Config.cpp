@@ -12,10 +12,15 @@ namespace Config
 	{
 		constexpr auto kPath = L"Data/SKSE/Plugins/SPS.ini";            // Vorgaben (Mod-Paket, von Vortex verwaltet)
 		constexpr auto kUserPath = L"Data/SKSE/Plugins/SPS_User.ini";   // Menue-Einstellungen (vom Plugin geschrieben)
+		constexpr auto kRetryDelay = 10s;                              // keine wiederholten Dateizugriffe pro Frame
 
 		std::filesystem::file_time_type g_lastWrite{};
 		std::filesystem::file_time_type g_lastWriteUser{};
 		std::chrono::steady_clock::time_point g_lastCheck{};
+		std::chrono::steady_clock::time_point g_resetRetry{};
+		std::chrono::steady_clock::time_point g_saveRetry{};
+		bool                                g_resetWarning = false;
+		bool                                g_saveWarning = false;
 		std::atomic<bool> g_dirty{ false };
 		std::atomic<bool> g_reset{ false };
 
@@ -159,8 +164,7 @@ namespace Config
 			// jedes Mal 10-50 ms auf
 			const std::wstring tmp = std::wstring(kUserPath) + L".tmp";
 			if (ini.SaveFile(tmp.c_str()) < 0 || !MoveFileExW(tmp.c_str(), kUserPath, MOVEFILE_REPLACE_EXISTING)) {
-				logger::warn("Menu settings could not be saved to SPS_User.ini (write protected?)");
-				return false;
+				return false;  // Der Aufrufer protokolliert den Fehler mit Backoff nur einmal.
 			}
 			g_lastWriteUser = LastWrite(kUserPath);  // eigene Aenderung nicht erneut laden
 			return true;
@@ -235,49 +239,81 @@ namespace Config
 			return;  // laeuft gerade im anderen Thread
 		}
 		try {
-		if (g_reset.exchange(false)) {
-			g_dirty.exchange(false);
-			std::error_code ec;
-			std::filesystem::remove(kUserPath, ec);
-			if (ec) {
-				g_reset.store(true);
-				g_dirty.store(true);
-				logger::warn("Menu: SPS_User.ini could not be deleted: {}", ec.message());
+			const auto now = std::chrono::steady_clock::now();
+
+			if (g_reset.exchange(false)) {
+				if (now < g_resetRetry) {
+					g_reset.store(true);  // Reset bleibt angefragt, aber erst nach dem Backoff wieder versuchen
+				} else {
+					std::error_code ec;
+					std::filesystem::remove(kUserPath, ec);
+					if (ec) {
+						g_reset.store(true);
+						g_resetRetry = now + kRetryDelay;
+						if (!g_resetWarning) {
+							logger::warn("Menu: SPS_User.ini could not be deleted: {}", ec.message());
+							g_resetWarning = true;
+						}
+						// Nicht zurueckspringen: der normale INI-Reload muss auch bei einem Reset-Fehler weiterlaufen.
+					} else {
+						g_resetRetry = {};
+						g_resetWarning = false;
+						g_saveRetry = {};
+						g_saveWarning = false;
+						g_dirty.store(false);
+						logger::info("Menu: SPS_User.ini deleted - defaults from SPS.ini");
+						Load();
+					}
+				}
+			}
+
+			const bool resetPending = g_reset.load(std::memory_order_relaxed);
+			const bool saveDue = now >= g_saveRetry;
+			// Menue geschlossen (keine SPS-Seite mehr seit 0,3 s gezeichnet) und noch Ungespeichertes: sofort speichern,
+			// ohne auf den 2-s-Takt zu warten. Während Reset/Backoff bleibt der normale 2-s-Reload-Takt aktiv.
+			const auto menuFrame = g_lastMenuFrameTicks.load(std::memory_order_relaxed);
+			const bool menuClosed = menuFrame != 0 &&
+			                        now.time_since_epoch().count() - menuFrame >= std::chrono::duration_cast<std::chrono::steady_clock::duration>(300ms).count();
+			const bool immediateSave = menuClosed && g_dirty.load(std::memory_order_relaxed) && !resetPending && saveDue;
+			if (!immediateSave && now - g_lastCheck < 2s) {
 				return;
-			} else {
-				logger::info("Menu: SPS_User.ini deleted - defaults from SPS.ini");
+			}
+			g_lastCheck = now;
+			// erst speichern, wenn seit 1 s nichts mehr geaendert wurde (Regler ziehen schrieb sonst alle 2 s die Datei) - oder
+			// sobald das Menue zu ist
+			const auto sinceDirty = now.time_since_epoch().count() - g_lastDirtyTicks.load(std::memory_order_relaxed);
+			if (!resetPending && saveDue && g_dirty.load(std::memory_order_relaxed) &&
+				(menuClosed || sinceDirty >= std::chrono::duration_cast<std::chrono::steady_clock::duration>(1s).count()) && g_dirty.exchange(false)) {
+				const auto saveFailed = [&](const char* a_detail) {
+					g_dirty.store(true);
+					g_saveRetry = now + kRetryDelay;
+					if (!g_saveWarning) {
+						if (a_detail) {
+							logger::warn("Menu settings could not be saved to SPS_User.ini (write protected?): {}", a_detail);
+						} else {
+							logger::warn("Menu settings could not be saved to SPS_User.ini (write protected?)");
+						}
+						g_saveWarning = true;
+					}
+				};
+				try {
+					if (SaveUser()) {
+						g_saveRetry = {};
+						g_saveWarning = false;
+						logger::info("Menu settings saved to SPS_User.ini");
+					} else {
+						saveFailed(nullptr);
+					}
+				} catch (const std::exception& e) {
+					saveFailed(e.what());
+				} catch (...) {
+					saveFailed(nullptr);
+				}
+			}
+			if (LastWrite(kPath) != g_lastWrite || LastWrite(kUserPath) != g_lastWriteUser) {
+				logger::info("SPS.ini / SPS_User.ini changed - reloading");
 				Load();
 			}
-		}
-		const auto now = std::chrono::steady_clock::now();
-		// Menue geschlossen (keine SPS-Seite mehr seit 0,3 s gezeichnet) und noch Ungespeichertes: sofort speichern, ohne
-		// auf den 2-s-Takt zu warten - wer direkt danach das Spiel beendet, verlor sonst die letzten Aenderungen
-		const auto menuFrame = g_lastMenuFrameTicks.load(std::memory_order_relaxed);
-		const bool menuClosed = menuFrame != 0 &&
-		                        now.time_since_epoch().count() - menuFrame >= std::chrono::duration_cast<std::chrono::steady_clock::duration>(300ms).count();
-		if (!(menuClosed && g_dirty.load()) && now - g_lastCheck < 2s) {
-			return;
-		}
-		g_lastCheck = now;
-		// erst speichern, wenn seit 1 s nichts mehr geaendert wurde (Regler ziehen schrieb sonst alle 2 s die Datei) - oder
-		// sobald das Menue zu ist
-		const auto sinceDirty = now.time_since_epoch().count() - g_lastDirtyTicks.load(std::memory_order_relaxed);
-		if (g_dirty.load() && (menuClosed || sinceDirty >= std::chrono::duration_cast<std::chrono::steady_clock::duration>(1s).count()) && g_dirty.exchange(false)) {
-			try {
-				if (SaveUser()) {
-					logger::info("Menu settings saved to SPS_User.ini");
-				} else {
-					g_dirty.store(true);  // fehlgeschlagener Schreibzugriff nicht still verwerfen
-				}
-			} catch (...) {
-				g_dirty.store(true);
-				throw;
-			}
-		}
-		if (LastWrite(kPath) != g_lastWrite || LastWrite(kUserPath) != g_lastWriteUser) {
-			logger::info("SPS.ini / SPS_User.ini changed - reloading");
-			Load();
-		}
 		} catch (const std::exception& e) {
 			logger::error("Settings could not be saved/loaded: {}", e.what());  // laeuft im Spiel-Hook: nichts nach aussen werfen
 		} catch (...) {
