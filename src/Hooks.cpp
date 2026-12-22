@@ -7,6 +7,7 @@
 #include "RenderLock.h"
 
 #include "InstancingAnalysis.h"
+#include "LightGather.h"
 #include "LightShadowCache.h"
 #include "ShadowCulling.h"
 #include "Stats.h"
@@ -237,6 +238,7 @@ namespace Hooks
 			RE::BSEventNotifyControl ProcessEvent(const RE::TESCellFullyLoadedEvent* a_event, RE::BSTEventSource<RE::TESCellFullyLoadedEvent>*) override
 			{
 				Stats::OnCellLoaded();
+				LightGather::Reset();
 				if (TracyIsConnected && a_event && a_event->cell) {
 					const auto msg = std::format("Cell geladen: {}", a_event->cell->GetFormEditorID());
 					TracyMessageC(msg.data(), msg.size(), 0x40A0FF);
@@ -275,6 +277,7 @@ namespace Hooks
 				if (a_event && a_event->opening && (a_event->menuName == RE::MainMenu::MENU_NAME || a_event->menuName == RE::LoadingMenu::MENU_NAME)) {
 					TextureStream::Reset(a_event->menuName == RE::MainMenu::MENU_NAME ? "main menu" : "loading screen");
 					LightShadowCache::Reset();
+					LightGather::Reset();
 					ShadowCulling::ResetWorld();
 					Occlusion::Reset();
 				}

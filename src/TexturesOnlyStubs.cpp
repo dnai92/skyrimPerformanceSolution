@@ -4,6 +4,7 @@
 
 #	include "EngineTimers.h"
 #	include "GpuTimer.h"
+#	include "LightGather.h"
 #	include "LightShadowCache.h"
 #	include "Occlusion.h"
 #	include "ShadowCulling.h"
@@ -12,6 +13,11 @@ namespace Occlusion
 {
 	void Reset() noexcept {}
 	void NoteDoorMoving(RE::TESObjectREFR*, float) noexcept {}
+}
+
+namespace LightGather
+{
+	void Reset() {}
 }
 
 namespace LightShadowCache

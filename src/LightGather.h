@@ -9,4 +9,5 @@
 namespace LightGather
 {
 	void Install();
+	void Reset();
 }

@@ -193,6 +193,24 @@ namespace InstancingAnalysis
 		std::vector<InstancedDraw::Instance>                    g_instFlat;
 		std::vector<InstancedDraw::Group>                       g_instFlatGroups;
 
+		// Unterdrueckte Original-Draws fuer den Fall, dass der Flush vor seinen Draws fehlschlaegt.
+		// Der Pass wird kopiert; der Rueckruf erfolgt vor dem Ende des umschliessenden RenderBatches.
+		using DeferredDrawFn = void (*)(RE::BSRenderPass*, std::uint32_t, bool, std::uint32_t);
+		struct DeferredDraw
+		{
+			RE::BSRenderPass pass;
+			std::uint32_t    technique;
+			bool             alphaTest;
+			std::uint32_t    renderFlags;
+			DeferredDrawFn   draw;
+		};
+		std::vector<DeferredDraw> g_instDeferred;
+
+		template <std::uint32_t Site>
+		struct RenderPassImmediately;
+		template <std::uint32_t Site>
+		bool DeferOriginal(RE::BSRenderPass* a_pass, std::uint32_t a_technique, bool a_alphaTest, std::uint32_t a_renderFlags) noexcept;
+
 		void* D3DContext() noexcept
 		{
 			const auto r = RE::BSGraphics::Renderer::GetSingleton();
@@ -360,6 +378,7 @@ namespace InstancingAnalysis
 		void FlushInstances() noexcept
 		{
 			const auto& cfg = Config::shadowInstancing;
+			const bool  noFlush = cfg.debugMode == 2 || cfg.debugMode == 3;
 			g_instFlat.clear();
 			g_instFlatGroups.clear();
 			for (std::uint32_t i = 0; i < g_instUsed; ++i) {
@@ -373,23 +392,32 @@ namespace InstancingAnalysis
 				g_instFlat.insert(g_instFlat.end(), g.instances.begin(), g.instances.end());
 				g_instFlatGroups.push_back(g.group);
 			}
-			if (!g_instFlatGroups.empty() && cfg.debugMode != 2 && cfg.debugMode != 3) {
-				if (InstancedDraw::Flush(D3DContext(), g_instFlat.data(), static_cast<std::uint32_t>(g_instFlat.size()), g_instFlatGroups.data(),
-						static_cast<std::uint32_t>(g_instFlatGroups.size()), (cfg.technique & 0x8000) != 0, cfg.debugMode == 1)) {
+			bool flushOK = false;
+			if (!g_instFlatGroups.empty() && !noFlush) {
+				flushOK = InstancedDraw::Flush(D3DContext(), g_instFlat.data(), static_cast<std::uint32_t>(g_instFlat.size()), g_instFlatGroups.data(),
+					static_cast<std::uint32_t>(g_instFlatGroups.size()), (cfg.technique & 0x8000) != 0, cfg.debugMode == 1);
+				if (flushOK) {
 					for (std::size_t n = 0; n < g_instFlat.size(); ++n) {
 						Stats::Count(Stats::Counter::InstancedMeshes);
 					}
 					for (std::size_t n = 0; n < g_instFlatGroups.size(); ++n) {
 						Stats::Count(Stats::Counter::InstancedCalls);
 					}
-				} else {
-					static std::uint32_t logged = 0;
-					if (logged < 5) {
-						++logged;
-						logger::warn("ShadowInstancing: drawing {} instances failed - their shadows were missing for one frame", g_instFlat.size());
-					}
 				}
 			}
+			if (!flushOK && !noFlush) {
+				static std::uint32_t logged = 0;
+				if (logged < 5) {
+					++logged;
+					logger::warn("ShadowInstancing: instanced draw of {} instances failed - original draws restored", g_instFlat.size());
+				}
+				// Flush kann vor seinen Draws fehlschlagen. Die unterdrueckten Originale dann wiederholen,
+				// statt Schatten fuer ein Bild zu verlieren.
+				for (auto& d : g_instDeferred) {
+					d.draw(&d.pass, d.technique, d.alphaTest, d.renderFlags);
+				}
+			}
+			g_instDeferred.clear();
 			g_instIndex.clear();
 			g_instUsed = 0;
 			g_instTotal = 0;
@@ -411,6 +439,9 @@ namespace InstancingAnalysis
 				const bool prev = g_instBatchActive;
 				g_instBatchActive = sun && !prev && InstancingWanted();
 				const bool mine = g_instBatchActive;
+				if (mine) {
+					g_instDeferred.clear();
+				}
 				const bool r = func(a_renderer, a_currentPass, a_bucketIndex, a_passIndexList, a_renderFlags);
 				if (mine) {
 					FlushInstances();
@@ -634,9 +665,10 @@ namespace InstancingAnalysis
 				}
 				bool first = false;
 				if (Site == 1 && g_instBatchActive && a_pass && Qualifies(*a_pass, a_alphaTest)) {
-					if (CollectInstance(*a_pass)) {
-						return;  // wird am Ende des Batches per Instancing gezeichnet
+					if (CollectInstance(*a_pass) && DeferOriginal<Site>(a_pass, a_technique, a_alphaTest, a_renderFlags)) {
+						return;  // Original wird bei Flush-Fehler aus dem Kopie-Datensatz nachgezeichnet
 					}
+					// Auch wenn das Merken fehlschlug: Original zeichnen (eine zusaetzliche Instanz ist dann nur redundant).
 					first = !g_instCaptured && Config::shadowInstancing.debugMode != 3;
 				}
 				const auto prev = t_callSite;
@@ -657,6 +689,23 @@ namespace InstancingAnalysis
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
+
+		template <std::uint32_t Site>
+		void CallDeferred(RE::BSRenderPass* a_pass, std::uint32_t a_technique, bool a_alphaTest, std::uint32_t a_renderFlags)
+		{
+			RenderPassImmediately<Site>::func(a_pass, a_technique, a_alphaTest, a_renderFlags);
+		}
+
+		template <std::uint32_t Site>
+		bool DeferOriginal(RE::BSRenderPass* a_pass, std::uint32_t a_technique, bool a_alphaTest, std::uint32_t a_renderFlags) noexcept
+		{
+			try {
+				g_instDeferred.push_back(DeferredDraw{ *a_pass, a_technique, a_alphaTest, a_renderFlags, &CallDeferred<Site> });
+				return true;
+			} catch (...) {
+				return false;
+			}
+		}
 
 		void Record(RE::BSRenderPass& a_pass) noexcept
 		{

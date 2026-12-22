@@ -69,6 +69,13 @@ namespace LightGather
 		};
 	}
 
+	void Reset()
+	{
+		std::scoped_lock lock(g_lock);
+		g_last.clear();
+		g_lastCleanup = {};
+	}
+
 	void Install()
 	{
 		// Lichtschleife ruft die Licht-Zuordnung dynamischer Punktlichter: AE ID 106335 +0x6E2 -> 106342,

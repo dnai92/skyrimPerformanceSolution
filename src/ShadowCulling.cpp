@@ -1071,11 +1071,7 @@ namespace ShadowCulling
 		{
 			static RE::BSShaderProperty::RenderPassArray* thunk(RE::BSLightingShaderProperty* a_this, RE::BSGeometry* a_geometry, std::uint32_t a_renderFlags, RE::BSShaderAccumulator* a_accumulator)
 			{
-				// Die Liste gehoert der Property und wird ueber lastRenderPassState zwischengespeichert: das Original baut sie
-				// nur neu, wenn sich der Zustand (z. B. Lichter) aendert. Leeren wir sie, bleibt das Objekt in den Folgeframes
-				// ohne Beleuchtungs-Draws (nur Tiefe -> graue Silhouette), bis es nah herankommt oder neu geladen wird.
-				// Deshalb eine leere Liste zurueckgeben und den Zwischenspeicher unangetastet lassen.
-				thread_local RE::BSShaderProperty::RenderPassArray empty{ nullptr, 0 };
+				// Ohne Draw-Filter bleibt der Original-Pass bestehen: eine leere Liste kann Lighting-Draws entfernen.
 				const auto passes = func(a_this, a_geometry, a_renderFlags, a_accumulator);
 				if (GamePaused()) {
 					return passes;
@@ -1089,10 +1085,8 @@ namespace ShadowCulling
 					// Pass-Liste) steht unter Verdacht fuer Licht-Abstuerze (1.0.65). Ohne Draw-Filter wie bisher.
 					if (MainDrawFilterReady()) {
 						Occlusion::MarkHidden(a_geometry);
-						return passes;
 					}
-					empty.head = nullptr;
-					return &empty;
+					return passes;
 				} else if (passes && passes->head && a_geometry) {
 					// Anzahl der Draws nur fuer die Verdeckungs-Statistik (Analyse-Protokoll / Messung)
 					std::uint32_t draws = 1;
@@ -1106,10 +1100,8 @@ namespace ShadowCulling
 					if (Occlusion::CountMain(*a_geometry, a_accumulator, draws) && !BelongsToActorNode(a_geometry)) {
 						if (Config::occlDrawFilter.load(std::memory_order_relaxed) && MainDrawFilterReady()) {
 							Occlusion::MarkHidden(a_geometry);  // normal anmelden, erst beim Draw im Hauptbild weglassen
-							return passes;
 						}
-						empty.head = nullptr;
-						return &empty;
+						return passes;
 					}
 				}
 				return passes;

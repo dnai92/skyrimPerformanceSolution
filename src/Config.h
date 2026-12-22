@@ -199,6 +199,9 @@ namespace Config
 	// Laedt SPS.ini (Vorgaben aus dem Mod-Paket) und darueber SPS_User.ini (Werte aus dem Menue im Spiel)
 	void Load();
 
+	// Atomarer Snapshot von TextureStream::exclude; Load() darf auch vom Present-Thread kommen.
+	std::shared_ptr<const std::string> ExcludeSnapshot();
+
 	// Prueft (alle ~2 s, Main-Thread) ob eine der INIs geaendert wurde und laedt sie dann neu.
 	// Schreibt ausserdem vorgemerkte Menue-Aenderungen in SPS_User.ini.
 	void ReloadIfChanged();

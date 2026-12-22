@@ -59,7 +59,6 @@ add_commonlibsse_plugin(
 		src/FarShadowGpu.cpp
 		src/ShadowCulling.cpp
 		src/Stats.cpp
-		extern/tracy/public/TracyClient.cpp
 )
 
 # Tracy direkt aus dem Submodul (v0.14.1 - Profiler-GUI muss dieselbe Version haben).
@@ -84,10 +83,13 @@ if(SPS_TEXTURES_ONLY)
 		PROPERTIES HEADER_FILE_ONLY ON)
 endif()
 if(SPS_TRACY)
-	# nur lokal erreichbar, keine Broadcasts ins Netz (Profiling-Builds bleiben trotzdem privat)
+	# Nur Profiling-Builds kompilieren den Tracy-Client und linken Winsock.
+	# Release/VR/Textures bleiben ohne Tracy- und Netzwerk-Code.
+	target_sources(${PROJECT_NAME} PRIVATE extern/tracy/public/TracyClient.cpp)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE TRACY_ENABLE TRACY_ONLY_LOCALHOST TRACY_NO_BROADCAST)
+	target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32)
 endif()
-target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32 dbghelp)
+target_link_libraries(${PROJECT_NAME} PRIVATE dbghelp)
 target_precompile_headers(${PROJECT_NAME} PRIVATE src/PCH.h)
 # Microsoft Detours (wie Community Shaders) - fuer Funktionen, die CS bereits per Detours umleitet
 find_path(DETOURS_INCLUDE_DIRS "detours/detours.h" REQUIRED)

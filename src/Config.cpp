@@ -199,6 +199,19 @@ namespace Config
 		// Hauptmenue und Ladebildschirme praesentieren aus einem eigenen Thread (Test 1.0.61) - Speichern/Laden darf von
 		// dort kommen (Menue-Aenderungen im Hauptmenue), aber nie gleichzeitig mit dem Main-Thread
 		std::mutex g_reloadLock;
+
+		std::atomic<std::shared_ptr<const std::string>>& ExcludeSlot()
+		{
+			static std::atomic<std::shared_ptr<const std::string>> slot{
+				std::make_shared<const std::string>(textureStream.exclude)
+			};
+			return slot;
+		}
+	}
+
+	std::shared_ptr<const std::string> ExcludeSnapshot()
+	{
+		return ExcludeSlot().load(std::memory_order_acquire);
 	}
 
 	void ReloadIfIdle()
@@ -223,11 +236,18 @@ namespace Config
 		}
 		try {
 		if (g_reset.exchange(false)) {
-			g_dirty.store(false);
+			g_dirty.exchange(false);
 			std::error_code ec;
 			std::filesystem::remove(kUserPath, ec);
-			logger::info("Menu: SPS_User.ini deleted - defaults from SPS.ini");
-			Load();
+			if (ec) {
+				g_reset.store(true);
+				g_dirty.store(true);
+				logger::warn("Menu: SPS_User.ini could not be deleted: {}", ec.message());
+				return;
+			} else {
+				logger::info("Menu: SPS_User.ini deleted - defaults from SPS.ini");
+				Load();
+			}
 		}
 		const auto now = std::chrono::steady_clock::now();
 		// Menue geschlossen (keine SPS-Seite mehr seit 0,3 s gezeichnet) und noch Ungespeichertes: sofort speichern, ohne
@@ -243,8 +263,15 @@ namespace Config
 		// sobald das Menue zu ist
 		const auto sinceDirty = now.time_since_epoch().count() - g_lastDirtyTicks.load(std::memory_order_relaxed);
 		if (g_dirty.load() && (menuClosed || sinceDirty >= std::chrono::duration_cast<std::chrono::steady_clock::duration>(1s).count()) && g_dirty.exchange(false)) {
-			if (SaveUser()) {
-				logger::info("Menu settings saved to SPS_User.ini");
+			try {
+				if (SaveUser()) {
+					logger::info("Menu settings saved to SPS_User.ini");
+				} else {
+					g_dirty.store(true);  // fehlgeschlagener Schreibzugriff nicht still verwerfen
+				}
+			} catch (...) {
+				g_dirty.store(true);
+				throw;
 			}
 		}
 		if (LastWrite(kPath) != g_lastWrite || LastWrite(kUserPath) != g_lastWriteUser) {
@@ -260,6 +287,7 @@ namespace Config
 
 	void Load()
 	{
+		(void)ExcludeSlot();  // Snapshot vor moeglichen parallelen Lesern initialisieren
 		if (!g_haveCompiled) {
 			g_compiled.SetUnicode();
 			SaveUser(&g_compiled);  // eingebaute Standards, bevor SPS.ini sie ueberschreibt
@@ -450,6 +478,7 @@ namespace Config
 		}
 		ts.budgetMs = std::clamp(static_cast<float>(ini.GetDoubleValue("TextureStream", "fBudgetMs", ts.budgetMs)), 0.05f, 5.0f);
 		ts.exclude = ini.GetValue("TextureStream", "sExclude", ts.exclude.c_str());
+		ExcludeSlot().store(std::make_shared<const std::string>(ts.exclude), std::memory_order_release);
 		ts.streamClothing = ini.GetBoolValue("TextureStream", "bStreamClothing", ts.streamClothing);
 		ts.streamCharacters = ini.GetBoolValue("TextureStream", "bStreamCharacters", ts.streamCharacters);
 		::TextureStream::SetDebugInclude(static_cast<std::uint32_t>(ini.GetLongValue("TextureStream", "iIncludeExcluded", 0)) & 0x1F);

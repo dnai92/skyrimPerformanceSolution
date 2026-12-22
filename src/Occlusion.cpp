@@ -1879,13 +1879,15 @@ namespace Occlusion
 			return false;
 		}
 		const bool diag = Diag();
-		auto&      s = Slot(a_accumulator);
-		// Hauptbild erkennen (wird auch zum Weglassen gebraucht) - Stichprobe je Thread genuegt fuer die Mehrheit
+		// Die Accumulator-Statistik wird nur fuer Diagnose/Berichte benoetigt. Im normalen Culling-Pfad
+		// Slot() auslassen; die Hauptbild-Erkennung macht IsMainViewAccumulator weiter unten.
+		auto& s = diag ? Slot(a_accumulator) : g_acc[3];
 		thread_local std::uint32_t tick = 0;
-		if ((++tick & 15) == 0) {
-			s.window.fetch_add(1, std::memory_order_relaxed);
-		}
 		if (diag) {
+			// Stichprobe je Thread genuegt fuer die Mehrheit der Hauptbild-Erkennung im Bericht.
+			if ((++tick & 15) == 0) {
+				s.window.fetch_add(1, std::memory_order_relaxed);
+			}
 			s.geoms.fetch_add(1, std::memory_order_relaxed);
 			s.draws.fetch_add(a_draws, std::memory_order_relaxed);
 		}

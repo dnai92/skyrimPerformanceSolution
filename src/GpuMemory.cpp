@@ -296,7 +296,7 @@ namespace GpuMemory
 			}
 			a_dedicated = vram;
 			a_shared = evicted;
-			return vram > 0;
+			return vram > 0 || evicted > 0;
 		}
 	}
 
@@ -313,7 +313,7 @@ namespace GpuMemory
 		}
 		a_dedicated = Sum(g_dedicated);
 		a_shared = Sum(g_shared);
-		return a_dedicated > 0;
+		return a_dedicated > 0 || a_shared > 0;
 	}
 
 	const char* Source() noexcept { return g_source; }
