@@ -1,10 +1,12 @@
 #include "TextureStream.h"
+#include "VfuncHook.h"
 #include "Features.h"
 
 #include "Config.h"
 #include "DetourHelper.h"
 #include "GpuMemory.h"
 #include "SceneUtil.h"
+#include "RenderLock.h"
 
 #include <condition_variable>
 #include <deque>
@@ -27,34 +29,58 @@ namespace TextureStream
 		{
 			bool          bc = false;  // Blockkompression: bytes = Bytes je 4x4-Block, sonst Bytes je Pixel
 			std::uint32_t bytes = 0;   // 0 = unbekannt (nie anfassen)
+			std::uint32_t dxgi = 0;    // kanonische Formatfamilie; 0 = unbekannt
 
 			bool operator==(const FormatInfo&) const = default;
 		};
+
+		// sRGB-/Typeless-Varianten teilen dasselbe Pixelformat. Signed/Unsigned-Formate bleiben getrennt.
+		std::uint32_t FormatFamily(std::uint32_t a_dxgi) noexcept
+		{
+			switch (a_dxgi) {
+			case 9: case 11: return 11;       // R16G16B16A16 typeless/UNORM
+			case 23: case 24: return 24;      // R10G10B10A2 typeless/UNORM
+			case 27: case 28: case 29: return 28;  // R8G8B8A8 typeless/UNORM/sRGB
+			case 48: case 49: return 49;      // R8G8 typeless/UNORM
+			case 53: case 56: return 56;      // R16 typeless/UNORM (D16_UNORM=55 bleibt getrennt)
+			case 60: case 61: return 61;      // R8 typeless/UNORM
+			case 70: case 71: case 72: return 71;  // BC1
+			case 73: case 74: case 75: return 74;  // BC2
+			case 76: case 77: case 78: return 77;  // BC3
+			case 79: case 80: return 80;      // BC4 UNORM
+			case 82: case 83: return 83;      // BC5 UNORM
+			case 94: case 95: return 95;      // BC6H UF16
+			case 97: case 98: case 99: return 98;  // BC7
+			case 87: case 90: case 91: return 87;  // B8G8R8A8
+			case 88: case 92: case 93: return 88;  // B8G8R8X8
+			default: return a_dxgi;
+			}
+		}
 
 		FormatInfo InfoOf(std::uint32_t a_dxgi) noexcept
 		{
 			switch (a_dxgi) {
 			case 70: case 71: case 72:  // BC1
 			case 79: case 80: case 81:  // BC4
-				return { true, 8 };
+				return { true, 8, FormatFamily(a_dxgi) };
 			case 73: case 74: case 75:  // BC2
 			case 76: case 77: case 78:  // BC3
 			case 82: case 83: case 84:  // BC5
 			case 94: case 95: case 96:  // BC6H
 			case 97: case 98: case 99:  // BC7
-				return { true, 16 };
+				return { true, 16, FormatFamily(a_dxgi) };
 			case 23: case 24: case 25:                                // R10G10B10A2
 			case 27: case 28: case 29: case 30: case 31: case 32:     // R8G8B8A8
 			case 87: case 88: case 90: case 91: case 92: case 93:     // B8G8R8A8 / X8
-				return { false, 4 };
+				return { false, 4, FormatFamily(a_dxgi) };
 			case 9: case 10: case 11: case 12: case 13: case 14:  // R16G16B16A16
-				return { false, 8 };
+				return { false, 8, FormatFamily(a_dxgi) };
 			case 48: case 49: case 50: case 51: case 52:              // R8G8
-			case 53: case 54: case 55: case 56: case 57: case 58:     // R16
+			case 53: case 54: case 55: case 56: case 57: case 58: case 59:  // R16 / D16
 			case 85: case 86: case 115:                               // B5G6R5 / B5G5R5A1 / B4G4R4A4
-				return { false, 2 };
+				return { false, 2, FormatFamily(a_dxgi) };
 			case 60: case 61: case 62: case 63: case 64: case 65:  // R8 / A8
-				return { false, 1 };
+				return { false, 1, FormatFamily(a_dxgi) };
 			default:
 				return {};
 			}
@@ -102,6 +128,46 @@ namespace TextureStream
 			std::uint32_t dxgiFormat, resourceDimension, miscFlag, arraySize, miscFlags2;
 		};
 
+		// Legacy-DDS hat kein DXGI-Feld. Nur eindeutig erkennbare Formate übernehmen;
+		// unbekannte Masken bleiben 0 und werden nicht zum Neuladen verwendet.
+		std::uint32_t LegacyFormat(const DDSPixelFormat& a_pf) noexcept
+		{
+			if (a_pf.rgbBitCount == 32) {
+				if (a_pf.rMask == 0x000000FF && a_pf.gMask == 0x0000FF00 && a_pf.bMask == 0x00FF0000 && a_pf.aMask == 0xFF000000) {
+					return 28;  // R8G8B8A8
+				}
+				if (a_pf.rMask == 0x00FF0000 && a_pf.gMask == 0x0000FF00 && a_pf.bMask == 0x000000FF) {
+					return a_pf.aMask == 0xFF000000 ? 87 : (a_pf.aMask == 0 ? 88 : 0);  // B8G8R8A8/X8
+				}
+			}
+			if (a_pf.rgbBitCount == 24 && a_pf.rMask == 0x00FF0000 && a_pf.gMask == 0x0000FF00 && a_pf.bMask == 0x000000FF) {
+				return 88;  // B8G8R8X8
+			}
+			if (a_pf.rgbBitCount == 16) {
+				if (a_pf.rMask == 0xFFFF && a_pf.gMask == 0 && a_pf.bMask == 0) {
+					return 56;  // R16 UNORM
+				}
+				if (a_pf.rMask == 0xF800 && a_pf.gMask == 0x07E0 && a_pf.bMask == 0x001F) {
+					return 85;  // B5G6R5
+				}
+				if (a_pf.rMask == 0x7C00 && a_pf.gMask == 0x03E0 && a_pf.bMask == 0x001F && a_pf.aMask == 0x8000) {
+					return 86;  // B5G5R5A1
+				}
+				if (a_pf.rMask == 0x0F00 && a_pf.gMask == 0x00F0 && a_pf.bMask == 0x000F && a_pf.aMask == 0xF000) {
+					return 115;  // B4G4R4A4
+				}
+			}
+			if (a_pf.rgbBitCount == 8) {
+				if (a_pf.rMask == 0xFF && a_pf.aMask == 0) {
+					return 61;  // R8 UNORM
+				}
+				if (a_pf.aMask == 0xFF && a_pf.rMask == 0) {
+					return 65;  // A8
+				}
+			}
+			return 0;
+		}
+
 		struct FileInfo
 		{
 			std::uint32_t width = 0, height = 0, mips = 0;
@@ -134,19 +200,29 @@ namespace TextureStream
 			if (pf.flags & 0x4) {  // FourCC
 				switch (pf.fourCC) {
 				case FourCC('D', 'X', 'T', '1'):
+					a_out.fi = { true, 8, 71 };
+					break;
 				case FourCC('A', 'T', 'I', '1'):
 				case FourCC('B', 'C', '4', 'U'):
+					a_out.fi = { true, 8, 80 };
+					break;
 				case FourCC('B', 'C', '4', 'S'):
-					a_out.fi = { true, 8 };
+					a_out.fi = { true, 8, 81 };
 					break;
 				case FourCC('D', 'X', 'T', '2'):
 				case FourCC('D', 'X', 'T', '3'):
+					a_out.fi = { true, 16, 74 };
+					break;
 				case FourCC('D', 'X', 'T', '4'):
 				case FourCC('D', 'X', 'T', '5'):
+					a_out.fi = { true, 16, 77 };
+					break;
 				case FourCC('A', 'T', 'I', '2'):
 				case FourCC('B', 'C', '5', 'U'):
+					a_out.fi = { true, 16, 83 };
+					break;
 				case FourCC('B', 'C', '5', 'S'):
-					a_out.fi = { true, 16 };
+					a_out.fi = { true, 16, 84 };
 					break;
 				case FourCC('D', 'X', '1', '0'):
 					{
@@ -165,7 +241,11 @@ namespace TextureStream
 					return std::format("FourCC 0x{:08X} unknown", pf.fourCC);
 				}
 			} else if (pf.flags & (0x40 | 0x20000 | 0x2)) {  // RGB / Luminanz / Alpha
-				a_out.fi = { false, pf.rgbBitCount / 8 };
+				const auto legacy = LegacyFormat(pf);
+				if (!legacy) {
+					return "pixel format unknown";
+				}
+				a_out.fi = { false, pf.rgbBitCount / 8, legacy };
 			} else {
 				return "pixel format unknown";
 			}
@@ -430,6 +510,7 @@ namespace TextureStream
 		struct Counters
 		{
 			std::uint32_t downs = 0, ups = 0, upFails = 0, upExpired = 0, probesBad = 0;
+			std::uint32_t renderLockBusy = 0;  // Frames, in denen die Render-Sperre belegt war (Einsetzen/Verkleinern verschoben)
 			std::uint32_t downsSkipped = 0;  // Verkleinern verworfen: veraltet oder inzwischen gebraucht
 			std::uint32_t recognized = 0;    // von uns verkleinert, nach Reset/Vergessen am Kennzeichen wiedererkannt
 			std::uint32_t pingPong = 0;
@@ -542,32 +623,44 @@ namespace TextureStream
 			return GetTag(a_r->texture, tag) && (tag.flags & kTagFile) != 0;  // ohne Kennzeichen: nicht von uns erkannt -> nie anfassen
 		}
 
-		// Das Spiel merkt sich je Pixel-Shader-Platz die gebundene Textur und bindet nicht neu, wenn der Zeiger gleich ist.
+		// Das Spiel merkt sich je Shader-Platz die gebundene Textur und bindet nicht neu, wenn der Zeiger gleich ist.
 		// Wird die alte nach der Freigabe-Frist zerstoert und landet eine neue an derselben Adresse, glaubt es, sie stecke
-		// schon -> Platz ohne gueltige Textur (schwarz). Plaetze mit der alten Textur daher leeren und als geaendert markieren.
+		// schon -> Platz ohne gueltige Textur (schwarz). Pixel- und Compute-Plaetze mit der alten Textur daher leeren und
+		// als geaendert markieren. In VR gibt es zusaetzlich globale SRV-Platzhalter, deren Dirty-Maske wir nicht aufloesen.
 		void ForgetBoundSrv(W::ID3D11ShaderResourceView* a_old) noexcept
 		{
 			const auto state = a_old ? RE::BSGraphics::RendererShadowState::GetSingleton() : nullptr;
 			if (!state) {
 				return;
 			}
+			const auto clearSlots = [a_old](auto& rd) {
+				for (std::uint32_t i = 0; i < 16; ++i) {
+					if (rd.PSTexture[i] == a_old) {
+						rd.PSTexture[i] = nullptr;
+						rd.PSResourceModifiedBits |= 1u << i;
+					}
+					if (rd.CSTexture[i] == a_old) {
+						rd.CSTexture[i] = nullptr;
+						rd.CSResourceModifiedBits |= 1u << i;
+					}
+				}
+			};
 #ifdef SPS_VR
 			auto& rd = state->GetVRRuntimeData();
+			clearSlots(rd);
+			rd.SRVModifiedBits |= 0xFFu;
 #else
 			auto& rd = state->GetRuntimeData();
+			clearSlots(rd);
 #endif
-			for (std::uint32_t i = 0; i < 16; ++i) {
-				if (rd.PSTexture[i] == a_old) {
-					rd.PSTexture[i] = nullptr;
-					rd.PSResourceModifiedBits |= 1u << i;
-				}
-			}
 		}
 
 		// a_full*: Originalgroesse laut Datei; a_ours: Ersatz ist kleiner als erlaubt (von uns verkleinert)
 		void Swap(RE::BSGraphics::Texture* a_r, W::ID3D11Texture2D* a_tex, W::ID3D11ShaderResourceView* a_srv, std::uint64_t a_oldBytes,
 			std::uint32_t a_fullW, std::uint32_t a_fullH, std::uint32_t a_fullMips, bool a_ours, std::uint32_t a_extCap)
 		{
+			// Aufrufer (ApplyResults, Downscale-Schleife in OnFrame) halten die Render-Sperre (TryRenderLock): Texturzeiger der
+			// Engine nicht tauschen, waehrend ein Worker-Thread den Kontext benutzt
 			SetTag(a_tex, kTagFile | (a_ours ? kTagOurs : 0), a_fullW, a_fullH, a_fullMips, a_extCap);
 			ForgetBoundSrv(a_r->resourceView);
 			DeferRelease(a_r->texture, a_oldBytes);
@@ -895,7 +988,19 @@ namespace TextureStream
 				if (Clock::now() - lastGpu >= 1s) {
 					lastGpu = Clock::now();
 					unsigned long long dedicated = 0, shared = 0;
-					if (GpuMemory::Query(dedicated, shared)) {
+					const bool         queried = GpuMemory::Query(dedicated, shared);
+					// Once, as soon as the game holds real amounts (the first queries run in the main menu)
+					static bool sourceLogged = false;
+					if (static int queries = 0; !sourceLogged && (++queries == 30 || (queried && dedicated >= (512ull << 20)))) {
+						sourceLogged = true;
+						if (queried) {
+							logger::info("TextureStream: process GPU memory from {} - {:.0f} MB in VRAM, {:.0f} MB paged out, DXGI reports {:.0f} MB", GpuMemory::Source(),
+								dedicated / 1048576.0, shared / 1048576.0, g_dxgiUsage.load(std::memory_order_relaxed) / 1048576.0);
+						} else {
+							logger::warn("TextureStream: process GPU memory not available ({}) - VRAM usage from DXGI only, no overflow detection", GpuMemory::Source());
+						}
+					}
+					if (queried) {
 						g_procDedicated.store(dedicated, std::memory_order_relaxed);
 						if (shared > g_procShared.load(std::memory_order_relaxed) + (32ull << 20)) {
 							g_sharedRiseTicks.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
@@ -936,9 +1041,11 @@ namespace TextureStream
 
 		// ---------------- Main-Thread-Logik ----------------
 
-		std::vector<std::pair<std::string, std::uint32_t>> g_excludeTokens;  // Pfadteil, Debug-Kategorie (0 = immer)
-		std::string                                        g_excludeSource;
-		std::atomic<std::uint32_t>                         g_debugInclude{ 0 };
+		// Der exclude-String wird moeglicherweise vom Present-Thread geladen. Jeder aufrufende Thread parsed seinen
+		// eigenen Snapshot, damit weder der String noch der Token-Vektor gleichzeitig gelesen und geschrieben werden.
+		thread_local std::vector<std::pair<std::string, std::uint32_t>> t_excludeTokens;  // Pfadteil, Debug-Kategorie (0 = immer)
+		thread_local std::string                                        t_excludeSource;
+		std::atomic<std::uint32_t>                                      g_debugInclude{ 0 };
 		std::uint32_t                                      g_appliedInclude = 0;  // im Durchlauf zuletzt angewendet (Main-Thread)
 
 		std::uint32_t CategoryOf(std::string_view a_tok) noexcept
@@ -951,13 +1058,17 @@ namespace TextureStream
 			return 0;
 		}
 
-		// Main-Thread (und Plugin-Start). Die Debug-Schalter heben einzelne Kategorien auf
+		// Die Debug-Schalter heben einzelne Kategorien auf. Ein Snapshot bleibt waehrend dieser Pruefung unveraendert.
 		bool Excluded(const std::string& a_path)
 		{
-			const auto& cfg = Config::textureStream.exclude;
-			if (cfg != g_excludeSource) {
-				g_excludeSource = cfg;
-				g_excludeTokens.clear();
+			const auto snapshot = Config::ExcludeSnapshot();
+			if (!snapshot) {
+				return false;  // fail-open, bevor der erste Snapshot vorhanden ist
+			}
+			const auto& cfg = *snapshot;
+			if (cfg != t_excludeSource) {
+				t_excludeSource = cfg;
+				t_excludeTokens.clear();
 				std::size_t pos = 0;
 				while (pos <= cfg.size()) {
 					const auto end = cfg.find(',', pos);
@@ -967,7 +1078,7 @@ namespace TextureStream
 					// Figuren-Pfad steuert der eigene Schalter (bStreamCharacters), nicht die Ausschlussliste
 					if (!tok.empty() && tok != "actors\\character\\") {
 						const auto cat = CategoryOf(tok);
-						g_excludeTokens.emplace_back(std::move(tok), cat);
+						t_excludeTokens.emplace_back(std::move(tok), cat);
 					}
 					if (end == std::string::npos) {
 						break;
@@ -976,7 +1087,7 @@ namespace TextureStream
 				}
 			}
 			const auto include = g_debugInclude.load(std::memory_order_relaxed);
-			return std::ranges::any_of(g_excludeTokens, [&](const auto& t) { return !(t.second & include) && a_path.find(t.first) != std::string::npos; });
+			return std::ranges::any_of(t_excludeTokens, [&](const auto& t) { return !(t.second & include) && a_path.find(t.first) != std::string::npos; });
 		}
 
 		// Koerper, Gesichter, Haare (textures\actors\character\...)
@@ -985,9 +1096,11 @@ namespace TextureStream
 			return a_path.find("actors\\character\\") != std::string_view::npos;
 		}
 
+		bool BlockedByOtherDownscaler() noexcept;
+
 		bool Active() noexcept
 		{
-			return Config::textureStream.enabled && Config::masterEnabled.load(std::memory_order_relaxed);
+			return Config::textureStream.enabled && Config::masterEnabled.load(std::memory_order_relaxed) && !BlockedByOtherDownscaler();
 		}
 
 		// benoetigte Kantenlaenge fuer eine Bildschirmgroesse, unabhaengig von Schaltern (fuer gemerkte Groessen)
@@ -1130,31 +1243,44 @@ namespace TextureStream
 
 		void SaveSizes()
 		{
-			std::vector<std::pair<std::string, std::uint32_t>> copy;
-			{
-				std::scoped_lock lock(g_sizeLock);
-				if (!g_sizesDirty) {
-					return;
-				}
-				g_sizesDirty = false;
-				copy.assign(g_loadEdge.begin(), g_loadEdge.end());
-			}
-			const auto    file = SizesFile();
-			const auto    tmp = std::filesystem::path(file).concat(".tmp");
-			std::ofstream out(tmp, std::ios::trunc);
-			out << kSizesHeader << '\n';
-			for (const auto& [path, edge] : copy) {
-				out << edge << '|' << path << '\n';
-			}
-			out.close();
-			std::error_code ec;
-			if (!out) {
-				std::filesystem::remove(tmp, ec);  // Platte voll / gesperrt: alte Datei behalten, spaeter erneut
+			const auto markDirty = [] {
 				std::scoped_lock lock(g_sizeLock);
 				g_sizesDirty = true;
-				return;
+			};
+			try {
+				std::vector<std::pair<std::string, std::uint32_t>> copy;
+				{
+					std::scoped_lock lock(g_sizeLock);
+					if (!g_sizesDirty) {
+						return;
+					}
+					g_sizesDirty = false;
+					copy.assign(g_loadEdge.begin(), g_loadEdge.end());
+				}
+				const auto    file = SizesFile();
+				const auto    tmp = std::filesystem::path(file).concat(".tmp");
+				std::ofstream out(tmp, std::ios::trunc);
+				out << kSizesHeader << '\n';
+				for (const auto& [path, edge] : copy) {
+					out << edge << '|' << path << '\n';
+				}
+				out.close();
+				std::error_code ec;
+				if (!out) {
+					std::filesystem::remove(tmp, ec);  // Platte voll / gesperrt: alte Datei behalten, spaeter erneut
+					markDirty();
+					return;
+				}
+				std::filesystem::rename(tmp, file, ec);
+				if (ec) {
+					std::error_code removeEc;
+					std::filesystem::remove(tmp, removeEc);
+					markDirty();
+					logger::warn("TextureStream: remembered sizes could not be saved: {}", ec.message());
+				}
+			} catch (...) {
+				markDirty();  // auch ein Exception vor dem Rename darf den Speicherversuch nicht verwerfen
 			}
-			std::filesystem::rename(tmp, file, ec);
 		}
 
 		// Lade-Thread: maxsize fuer die gerade geladene Textur (0 = unbegrenzt)
@@ -1170,7 +1296,7 @@ namespace TextureStream
 			}
 			const bool remembered = Config::textureStream.loadReduced && LoadPressure();
 			const auto cap = g_userCapLoad.load(std::memory_order_relaxed);
-			if (!Config::textureStream.enabled || !Config::masterEnabled.load(std::memory_order_relaxed) || (!remembered && cap == 0)) {
+			if (!Active() || (!remembered && cap == 0)) {
 				g_diagOff.fetch_add(1, std::memory_order_relaxed);
 				return 0;
 			}
@@ -1556,6 +1682,7 @@ namespace TextureStream
 				st.eligible = false;
 				return;
 			}
+			// Immediate Context ausserhalb der Engine-Draws (Player-Update): die Downscale-Schleife in OnFrame haelt die Render-Sperre
 			for (std::uint32_t i = 0; i < desc.mipLevels; ++i) {
 				g_context->CopySubresourceRegion(tex, i, 0, 0, 0, st.res, i + drop, nullptr);
 			}
@@ -1613,6 +1740,20 @@ namespace TextureStream
 			{
 				std::scoped_lock lock(g_qLock);
 				results.swap(g_results);
+			}
+			if (results.empty()) {
+				ProcessDeferred();
+				return;
+			}
+			// Einsetzen tauscht Texturzeiger der Engine: nur mit der Render-Sperre. Belegt (anderer Thread) -> alles im
+			// naechsten Frame, nie darauf warten (1.0.74 wartete, Einfrieren beim Aendern der Texturgroesse, Nexus)
+			const TryRenderLock renderLock;
+			if (!renderLock) {
+				std::scoped_lock lock(g_qLock);
+				g_results.insert(g_results.begin(), std::make_move_iterator(results.begin()), std::make_move_iterator(results.end()));
+				++g_stats.renderLockBusy;
+				ProcessDeferred();
+				return;
 			}
 			// Neu geladene Texturen nach Datenmenge pro Frame einsetzen (1.0.13: 14 Stueck / 112 MB in einem Frame fielen
 			// mit einem 246-ms-Frame zusammen) - der Rest wartet auf die naechsten Frames
@@ -2283,9 +2424,10 @@ namespace TextureStream
 			}
 			const auto& s = g_stats;
 			const auto  capText = g_userCap ? std::format(" (by max. size {}: {}, {:.0f} MB)", g_userCap, capped, cappedMB) : std::string{};
-			logger::info("[TextureStream] VRAM {:.1f}/{:.1f} GB ({:.0f} %, paged out {:.0f} MB) | downscaled {} textures, {:.0f} MB saved{} | last minute: "
+			logger::info("[TextureStream] VRAM {:.1f}/{:.1f} GB ({:.0f} %, DXGI {:.1f} GB, paged out {:.0f} MB) | downscaled {} textures, {:.0f} MB saved{} | last minute: "
 						 "downscaled {} (skipped {}), reloaded {} ({:.0f} MB), ping-pong {}, refilled {}, loaded reduced {}, from RAM {}, load errors {}, recognized after reset {}",
-				g_vramUsage.load() / 1073741824.0, g_vramBudget.load() / 1073741824.0, std::max(0.0f, g_vramPct.load()), g_procShared.load() / 1048576.0, reduced,
+				g_vramUsage.load() / 1073741824.0, g_vramBudget.load() / 1073741824.0, std::max(0.0f, g_vramPct.load()), g_dxgiUsage.load() / 1073741824.0,
+				g_procShared.load() / 1048576.0, reduced,
 				savedMB, capText, s.downs, s.downsSkipped, s.ups, s.upMB, s.pingPong, s.refills, g_loadedReduced.exchange(0), g_cacheHits.exchange(0), s.upFails, s.recognized);
 			g_cacheMisses.exchange(0);
 			g_diagCreate.exchange(0);
@@ -2297,6 +2439,9 @@ namespace TextureStream
 			{
 				std::scoped_lock missLock(g_missLock);
 				g_missSamples.clear();
+			}
+			if (g_stats.renderLockBusy > 0) {
+				logger::info("[TextureStream] render lock busy in {} frames - swaps waited for the next frame", g_stats.renderLockBusy);
 			}
 			g_stats = {};
 		}
@@ -2383,6 +2528,9 @@ namespace TextureStream
 				}
 				g_missSamples.clear();
 			}
+			if (g_stats.renderLockBusy > 0) {
+				logger::info("[TextureStream] render lock busy in {} frames - swaps waited for the next frame", g_stats.renderLockBusy);
+			}
 			g_stats = {};
 		}
 	}
@@ -2423,7 +2571,12 @@ namespace TextureStream
 
 	namespace
 	{
-		bool g_otherDownscaler = false;
+		std::atomic<bool> g_otherDownscaler{ false };
+
+		bool BlockedByOtherDownscaler() noexcept
+		{
+			return g_otherDownscaler.load(std::memory_order_relaxed) && !Config::textureStream.allowWithDownscaler;
+		}
 	}
 
 	bool OtherDownscalerLoaded() noexcept
@@ -2431,21 +2584,36 @@ namespace TextureStream
 		return g_otherDownscaler;
 	}
 
+	bool OtherDownscalerBlocks() noexcept { return BlockedByOtherDownscaler(); }
+
+	void DetectOtherDownscaler()
+	{
+		const bool found = REX::W32::GetModuleHandleW(L"TextureDownscaler.dll") != nullptr;
+		if (found == g_otherDownscaler.exchange(found)) {
+			return;  // schon gemeldet
+		}
+		if (found) {
+			if (Config::textureStream.allowWithDownscaler) {
+				logger::warn("TextureStream: Texture Downscaler (TextureDownscaler.dll) is loaded and streaming is allowed together with it "
+							 "(bAllowWithTextureDownscaler) - if textures turn black, switch that off again.");
+			} else {
+				logger::warn("TextureStream: Texture Downscaler (TextureDownscaler.dll) is loaded - texture streaming stays off (black textures "
+							 "were reported with both). Can be allowed in the SPS menu (bAllowWithTextureDownscaler).");
+			}
+		}
+	}
+
 	void InstallLate()
 	{
 		// Texture Downscaler (Nexus 187049) greift in denselben DDS-Lader ein und deckelt jede Textur fest: SPS kann
 		// gedeckelte Texturen beim Naeherkommen nicht mehr voll laden, Nutzer meldeten Texturfehler mit beiden
-		g_otherDownscaler = REX::W32::GetModuleHandleW(L"TextureDownscaler.dll") != nullptr;
-		if (g_otherDownscaler) {
-			logger::warn("TextureStream: Texture Downscaler (TextureDownscaler.dll) is loaded - SPS keeps the sizes it loads and only shrinks further when "
-						 "VRAM gets tight. If textures look wrong, switch off texture streaming in the SPS menu.");
-		}
+		DetectOtherDownscaler();
 		// BSShaderResourceManager-vtable Eintrag 0xD0 (Renderer-Textur aus NiSourceTexture anlegen; aufgerufen aus
 		// AE ID 70716 / SE dieselbe Klasse, ebenfalls 0xD0 - offline geprueft) umbiegen. Nach anderen Mods (kDataLoaded):
 		// eine dort schon eingetragene fremde Funktion bleibt drin und wird von uns aufgerufen.
 		{
 			REL::Relocation<std::uintptr_t> vtbl{ RE::VTABLE_BSShaderResourceManager[0] };
-			CreateRenderData::func = reinterpret_cast<decltype(CreateRenderData::func)>(vtbl.write_vfunc(0xD0 / 8, &CreateRenderData::thunk));
+			VfuncHook::Write(vtbl, 0xD0 / 8, &CreateRenderData::thunk, CreateRenderData::func);
 			logger::info("Hook installed: BSShaderResourceManager::CreateTexture (vtable 0xD0, previously 0x{:X}) - remember texture for DDS loader",
 				reinterpret_cast<std::uintptr_t>(CreateRenderData::func));
 			Features::Report("Load textures at remembered size", "Gleich in gemerkter Größe laden", LoadDDS::func != nullptr,
@@ -2459,11 +2627,13 @@ namespace TextureStream
 			return;
 		}
 		// VRAM-Abfrage schon vor dem ersten Spielstand bereit (Budget-Modus beim allerersten Laden)
-		if (!g_device) {
+		if (!g_device || !g_context) {
 			g_device = device;
 			g_context = renderer->GetRuntimeData().context;
-			InitAdapter();
-			UpdateVram();
+			if (g_device && g_context && !g_adapter) {
+				InitAdapter();
+				UpdateVram();
+			}
 		}
 		EnsureWorker();  // misst ab jetzt 1x/s den Grafikspeicher des Prozesses
 		// Ladeweg-Diagnose (Aufrufstapel bei jeder Texturerstellung) nur mit [General] bAnalysis - kostet beim Laden Zeit
@@ -2599,7 +2769,7 @@ namespace TextureStream
 		g_userCap = Active() && cfg.maxEdge >= 256.0f ? static_cast<std::uint32_t>(cfg.maxEdge) : 0u;
 		g_userCapLoad.store(g_userCap, std::memory_order_relaxed);
 
-		if (!g_device) {
+		if (!g_device || !g_context) {
 			if (const auto renderer = RE::BSGraphics::Renderer::GetSingleton()) {
 				g_device = renderer->GetRuntimeData().forwarder;
 				g_context = renderer->GetRuntimeData().context;
@@ -2607,7 +2777,9 @@ namespace TextureStream
 			if (!g_device || !g_context) {
 				return;
 			}
-			InitAdapter();
+			if (!g_adapter) {
+				InitAdapter();
+			}
 		}
 		if (g_probeCenter.exchange(false)) {
 			UpdateCamera();
@@ -2664,7 +2836,15 @@ namespace TextureStream
 			});
 		}
 		std::uint64_t freedThisFrame = 0;
-		for (int i = 0; i < 8 && !g_down.empty() && g_deferred.size() < 64; ++i) {
+		// Verkleinern kopiert am Immediate Context und tauscht Texturzeiger: nur mit der Render-Sperre, sonst naechster Frame
+		std::optional<TryRenderLock> downLock;
+		if (!g_down.empty()) {
+			downLock.emplace();
+		}
+		if (downLock && !*downLock) {
+			++g_stats.renderLockBusy;
+		}
+		for (int i = 0; downLock && *downLock && i < 8 && !g_down.empty() && g_deferred.size() < 64; ++i) {
 			const auto job = std::move(g_down.front());
 			g_down.pop_front();
 			std::uint64_t freed = 0;

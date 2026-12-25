@@ -1,4 +1,5 @@
 #include "InstancingAnalysis.h"
+#include "VfuncHook.h"
 #include "Features.h"
 
 #include "Config.h"
@@ -192,17 +193,43 @@ namespace InstancingAnalysis
 		std::vector<InstancedDraw::Instance>                    g_instFlat;
 		std::vector<InstancedDraw::Group>                       g_instFlatGroups;
 
+		// Unterdrueckte Original-Draws fuer den Fall, dass der Flush vor seinen Draws fehlschlaegt.
+		// Der Pass wird kopiert; der Rueckruf erfolgt vor dem Ende des umschliessenden RenderBatches.
+		using DeferredDrawFn = void (*)(RE::BSRenderPass*, std::uint32_t, bool, std::uint32_t);
+		struct DeferredDraw
+		{
+			RE::BSRenderPass pass;
+			std::uint32_t    technique;
+			bool             alphaTest;
+			std::uint32_t    renderFlags;
+			DeferredDrawFn   draw;
+		};
+		std::vector<DeferredDraw> g_instDeferred;
+
+		template <std::uint32_t Site>
+		struct RenderPassImmediately;
+		template <std::uint32_t Site>
+		bool DeferOriginal(RE::BSRenderPass* a_pass, std::uint32_t a_technique, bool a_alphaTest, std::uint32_t a_renderFlags) noexcept;
+
 		void* D3DContext() noexcept
 		{
 			const auto r = RE::BSGraphics::Renderer::GetSingleton();
 			return r ? static_cast<void*>(r->GetRuntimeData().context) : nullptr;
 		}
 
+		// Spieler in einem Innenraum (Main-Thread setzt je Frame in OnFrame). Innen pausiert das Buendeln: Mods wie Dynamic
+		// Window Shadows (Bottled/Open Shaders) nutzen dort eine Innenraum-Sonne, deren Schattenkarte die Lichtstrahlen
+		// durch die Fenster formt - mit gebuendelten Schatten fehlten die Strahlen (Nexus 15.12.2026). Draussen bleibt alles gleich.
+		std::atomic<bool> g_inInterior{ false };
+
 		bool InstancingWanted() noexcept
 		{
 			const auto& cfg = Config::shadowInstancing;
 			// SE 1.5.97: Shader-/Konstantenpuffer-Interna nicht geprueft -> nie
 			if (!cfg.enabled || !Config::masterEnabled.load(std::memory_order_relaxed) || g_instInitFailed || !REL::Module::IsAE()) {
+				return false;
+			}
+			if (g_inInterior.load(std::memory_order_relaxed)) {
 				return false;
 			}
 			if (!InstancedDraw::Ready()) {
@@ -351,6 +378,7 @@ namespace InstancingAnalysis
 		void FlushInstances() noexcept
 		{
 			const auto& cfg = Config::shadowInstancing;
+			const bool  noFlush = cfg.debugMode == 2 || cfg.debugMode == 3;
 			g_instFlat.clear();
 			g_instFlatGroups.clear();
 			for (std::uint32_t i = 0; i < g_instUsed; ++i) {
@@ -364,23 +392,32 @@ namespace InstancingAnalysis
 				g_instFlat.insert(g_instFlat.end(), g.instances.begin(), g.instances.end());
 				g_instFlatGroups.push_back(g.group);
 			}
-			if (!g_instFlatGroups.empty() && cfg.debugMode != 2 && cfg.debugMode != 3) {
-				if (InstancedDraw::Flush(D3DContext(), g_instFlat.data(), static_cast<std::uint32_t>(g_instFlat.size()), g_instFlatGroups.data(),
-						static_cast<std::uint32_t>(g_instFlatGroups.size()), (cfg.technique & 0x8000) != 0, cfg.debugMode == 1)) {
+			bool flushOK = false;
+			if (!g_instFlatGroups.empty() && !noFlush) {
+				flushOK = InstancedDraw::Flush(D3DContext(), g_instFlat.data(), static_cast<std::uint32_t>(g_instFlat.size()), g_instFlatGroups.data(),
+					static_cast<std::uint32_t>(g_instFlatGroups.size()), (cfg.technique & 0x8000) != 0, cfg.debugMode == 1);
+				if (flushOK) {
 					for (std::size_t n = 0; n < g_instFlat.size(); ++n) {
 						Stats::Count(Stats::Counter::InstancedMeshes);
 					}
 					for (std::size_t n = 0; n < g_instFlatGroups.size(); ++n) {
 						Stats::Count(Stats::Counter::InstancedCalls);
 					}
-				} else {
-					static std::uint32_t logged = 0;
-					if (logged < 5) {
-						++logged;
-						logger::warn("ShadowInstancing: drawing {} instances failed - their shadows were missing for one frame", g_instFlat.size());
-					}
 				}
 			}
+			if (!flushOK && !noFlush) {
+				static std::uint32_t logged = 0;
+				if (!g_instFlatGroups.empty() && logged < 5) {
+					++logged;
+					logger::warn("ShadowInstancing: instanced draw of {} instances failed - original draws restored", g_instFlat.size());
+				}
+				// Flush kann vor seinen Draws fehlschlagen. Die unterdrueckten Originale dann wiederholen,
+				// statt Schatten fuer ein Bild zu verlieren.
+				for (auto& d : g_instDeferred) {
+					d.draw(&d.pass, d.technique, d.alphaTest, d.renderFlags);
+				}
+			}
+			g_instDeferred.clear();
 			g_instIndex.clear();
 			g_instUsed = 0;
 			g_instTotal = 0;
@@ -402,6 +439,9 @@ namespace InstancingAnalysis
 				const bool prev = g_instBatchActive;
 				g_instBatchActive = sun && !prev && InstancingWanted();
 				const bool mine = g_instBatchActive;
+				if (mine) {
+					g_instDeferred.clear();
+				}
 				const bool r = func(a_renderer, a_currentPass, a_bucketIndex, a_passIndexList, a_renderFlags);
 				if (mine) {
 					FlushInstances();
@@ -604,11 +644,17 @@ namespace InstancingAnalysis
 			static void thunk(RE::BSRenderPass* a_pass, std::uint32_t a_technique, bool a_alphaTest, std::uint32_t a_renderFlags)
 			{
 				if (a_pass && ShadowCulling::DrawFilterMayApply()) {
+					if (ShadowCulling::SkipHiddenMainDraw(*a_pass)) {
+						return;  // Verdeckung: im Hauptbild verdeckt (normal angemeldet, erst hier weggelassen)
+					}
 					if (ShadowCulling::ShouldSkipDepthPrepassDraw(*a_pass)) {
 						return;  // Tiefenvorpass: kleines, fernes Objekt -> Draw ueberspringen
 					}
 					if (ShadowCulling::SkipActorPartShadowDraw(*a_pass)) {
 						return;  // kleines Figurenteil in der Ferne: Schatten nicht sichtbar
+					}
+					if (ShadowCulling::SkipPointShadowDraw(*a_pass)) {
+						return;  // Fackelschatten: kleines fernes Objekt oder ferne Figur
 					}
 					if (LightShadowCache::SkipDraw(*a_pass)) {
 						return;  // Schatten steckt in der zwischengespeicherten Karte
@@ -619,9 +665,10 @@ namespace InstancingAnalysis
 				}
 				bool first = false;
 				if (Site == 1 && g_instBatchActive && a_pass && Qualifies(*a_pass, a_alphaTest)) {
-					if (CollectInstance(*a_pass)) {
-						return;  // wird am Ende des Batches per Instancing gezeichnet
+					if (CollectInstance(*a_pass) && DeferOriginal<Site>(a_pass, a_technique, a_alphaTest, a_renderFlags)) {
+						return;  // Original wird bei Flush-Fehler aus dem Kopie-Datensatz nachgezeichnet
 					}
+					// Auch wenn das Merken fehlschlug: Original zeichnen (eine zusaetzliche Instanz ist dann nur redundant).
 					first = !g_instCaptured && Config::shadowInstancing.debugMode != 3;
 				}
 				const auto prev = t_callSite;
@@ -642,6 +689,23 @@ namespace InstancingAnalysis
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
+
+		template <std::uint32_t Site>
+		void CallDeferred(RE::BSRenderPass* a_pass, std::uint32_t a_technique, bool a_alphaTest, std::uint32_t a_renderFlags)
+		{
+			RenderPassImmediately<Site>::func(a_pass, a_technique, a_alphaTest, a_renderFlags);
+		}
+
+		template <std::uint32_t Site>
+		bool DeferOriginal(RE::BSRenderPass* a_pass, std::uint32_t a_technique, bool a_alphaTest, std::uint32_t a_renderFlags) noexcept
+		{
+			try {
+				g_instDeferred.push_back(DeferredDraw{ *a_pass, a_technique, a_alphaTest, a_renderFlags, &CallDeferred<Site> });
+				return true;
+			} catch (...) {
+				return false;
+			}
+		}
 
 		void Record(RE::BSRenderPass& a_pass) noexcept
 		{
@@ -684,6 +748,7 @@ namespace InstancingAnalysis
 			{
 				Stats::Count(Stats::Counter::UtilityDraws);
 				LightShadowCache::OnUtilityDraw();
+				ShadowCulling::FarOnUtilityDraw();
 				if (ShadowCulling::InDepthPrepass()) {
 					Stats::Count(Stats::Counter::DepthDrawsAll);
 				}
@@ -775,14 +840,14 @@ namespace InstancingAnalysis
 	void Install()
 	{
 		REL::Relocation<std::uintptr_t> sunVtbl{ RE::VTABLE_BSShadowDirectionalLight[0] };
-		SunShadowRender::func = sunVtbl.write_vfunc(0xA, SunShadowRender::thunk);
-		SunShadowAccumulate::func = sunVtbl.write_vfunc(0x9, SunShadowAccumulate::thunk);
-		SunUpdateCamera::func = sunVtbl.write_vfunc(0x10, SunUpdateCamera::thunk);
+		VfuncHook::Write(sunVtbl, 0xA, SunShadowRender::thunk, SunShadowRender::func);
+		VfuncHook::Write(sunVtbl, 0x9, SunShadowAccumulate::thunk, SunShadowAccumulate::func);
+		VfuncHook::Write(sunVtbl, 0x10, SunUpdateCamera::thunk, SunUpdateCamera::func);
 		logger::info("Hooks installed: BSShadowDirectionalLight::Accumulate (0x9) / Render (0xA)");
 		REL::Relocation<std::uintptr_t> parabolicVtbl{ RE::VTABLE_BSShadowParabolicLight[0] };
 		REL::Relocation<std::uintptr_t> frustumVtbl{ RE::VTABLE_BSShadowFrustumLight[0] };
-		LightShadowRender<0>::func = parabolicVtbl.write_vfunc(0xA, LightShadowRender<0>::thunk);
-		LightShadowRender<1>::func = frustumVtbl.write_vfunc(0xA, LightShadowRender<1>::thunk);
+		VfuncHook::Write(parabolicVtbl, 0xA, LightShadowRender<0>::thunk, LightShadowRender<0>::func);
+		VfuncHook::Write(frustumVtbl, 0xA, LightShadowRender<1>::thunk, LightShadowRender<1>::func);
 		logger::info("Hooks installed: BSShadowParabolicLight / BSShadowFrustumLight::Render (0xA) - GPU timing");
 
 		// Den Detour braucht nur das Buendeln. Aeltere Community-Shaders-Versionen vertragen ihn nicht (CTD im Hauptmenue),
@@ -804,7 +869,7 @@ namespace InstancingAnalysis
 		}
 
 		REL::Relocation<std::uintptr_t> utilVtbl{ RE::VTABLE_BSUtilityShader[0] };
-		UtilitySetupGeometry::func = utilVtbl.write_vfunc(0x6, UtilitySetupGeometry::thunk);
+		VfuncHook::Write(utilVtbl, 0x6, UtilitySetupGeometry::thunk, UtilitySetupGeometry::func);
 		logger::info("Hook installed: BSUtilityShader::SetupGeometry (vfunc 0x6)");
 
 		// Aufrufstellen von RenderPassImmediately (dieselben wie Community Shaders/LightLimitFix) - nur zur Zuordnung
@@ -824,6 +889,14 @@ namespace InstancingAnalysis
 
 	void OnFrame()
 	{
+		{
+			const auto player = RE::PlayerCharacter::GetSingleton();
+			const auto cell = player ? player->GetParentCell() : nullptr;
+			const bool inside = cell && cell->IsInteriorCell();
+			if (g_inInterior.exchange(inside, std::memory_order_relaxed) != inside && Config::shadowInstancing.enabled) {
+				logger::info("ShadowInstancing: {}", inside ? "paused in interiors (interior sun shadows stay with the engine)" : "active again (exterior)");
+			}
+		}
 		EndFrame();
 		EndFrame2();
 		if (++g_frameCounter % kReportFrames == 0) {

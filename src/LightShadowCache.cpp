@@ -1,4 +1,5 @@
 #include "LightShadowCache.h"
+#include "Occlusion.h"
 
 #include "Config.h"
 #include "Features.h"
@@ -50,6 +51,7 @@ namespace LightShadowCache
 			bool                                  valid = false;        // Cache-Inhalt passt
 			bool                                  built = false;        // Aufbau-Frame: Kopie gesichert
 			bool                                  drawn = false;        // in diesem Frame gezeichnet
+			std::uint32_t                         drawnMask = 0;   // erfolgreich verarbeitete Karten in diesem Frame
 			bool                                  unsupported = false;  // Karten in verschiedenen Ebenen
 			bool                                  uncovered = false;    // Aufbau: Draws ausserhalb des Filters (Figur koennte im Cache stecken)
 			REX::W32::ID3D11Texture2D*            tex = nullptr;        // eigene Kopie der Ebene
@@ -62,6 +64,10 @@ namespace LightShadowCache
 			{
 				RE::NiTransform pose;  // Lage beim Aufbau
 				std::uint32_t   seen;  // Frame der letzten Pruefung (doppelte Aufnahme nur einmal zaehlen)
+				RE::BSFixedString name;  // besitzt den String; erkannt auch eine wiederverwendete Geometry-Adresse
+				const void*     rendererData = nullptr;
+				const void*     vertexBuffer = nullptr;
+				const void*     indexBuffer = nullptr;
 			};
 			std::mutex                                       lock;
 			std::unordered_map<const RE::BSGeometry*, Entry> statics;   // Inhalt des Caches
@@ -145,11 +151,29 @@ namespace LightShadowCache
 			return false;
 		}
 
+		LightState::Entry GeometryEntry(const RE::BSGeometry& a_geom)
+		{
+			const auto& data = a_geom.GetGeometryRuntimeData();
+			const auto* rd = data.rendererData;
+			return { a_geom.world, 0, a_geom.name, rd, rd ? rd->vertexBuffer : nullptr, rd ? rd->indexBuffer : nullptr };
+		}
+
+		bool SameGeometryIdentity(const LightState::Entry& a_entry, const RE::BSGeometry& a_geom) noexcept
+		{
+			const auto& data = a_geom.GetGeometryRuntimeData();
+			const auto* rd = data.rendererData;
+			return a_entry.name == a_geom.name && a_entry.rendererData == rd &&
+			       a_entry.vertexBuffer == (rd ? rd->vertexBuffer : nullptr) && a_entry.indexBuffer == (rd ? rd->indexBuffer : nullptr);
+		}
+
 		std::mutex                                     g_moverLock;
 		std::unordered_map<std::string, std::uint32_t> g_movers;  // Namen der Meshes, die einen Neuaufbau ausloesten
 
 		void RecordMover(const RE::BSGeometry& a_geom) noexcept
 		{
+			if (!Config::analysis.load(std::memory_order_relaxed)) {
+				return;  // Namen und Lock nur fuer den Analyse-Bericht
+			}
 			try {
 				std::scoped_lock lock(g_moverLock);
 				if (g_movers.size() < 256) {
@@ -256,6 +280,12 @@ namespace LightShadowCache
 			a_l.broken = false;
 		}
 
+		void InvalidateCache(LightState& a_l) noexcept
+		{
+			a_l.valid = a_l.built = a_l.prebuilt = false;
+			a_l.drawnMask = 0;
+		}
+
 		void Drop(LightState& a_l) noexcept
 		{
 			if (a_l.tex) {
@@ -272,6 +302,7 @@ namespace LightShadowCache
 				a_l.promoted.clear();
 			}
 			a_l.valid = a_l.built = a_l.drawn = a_l.unsupported = a_l.uncovered = false;
+			a_l.drawnMask = 0;
 			a_l.stableFrames = a_l.camCount = 0;
 			a_l.mode.store(static_cast<int>(Mode::kNormal), std::memory_order_relaxed);
 			for (auto& c : a_l.cams) {
@@ -338,10 +369,18 @@ namespace LightShadowCache
 			       EnsureTexture(g_prevTex, g_prevW, g_prevH, g_prevFormat, a_src, a_recreated);
 		}
 
-		// Kopieren bei abgehaengten Render-Zielen (die Schattenkarte ist gerade als Tiefenpuffer gebunden)
-		void CopyUnbound(REX::W32::ID3D11Resource* a_dst, std::uint32_t a_dstSub, REX::W32::ID3D11Resource* a_src, std::uint32_t a_srcSub) noexcept
+		// Kopieren bei abgehaengten Render-Zielen (die Schattenkarte ist gerade als Tiefenpuffer gebunden).
+		// Nur auf dem Frame-Thread und mit vorhandenem Context; false bedeutet: Cache nicht als gesichert behandeln.
+		bool CopyUnbound(REX::W32::ID3D11Resource* a_dst, std::uint32_t a_dstSub, REX::W32::ID3D11Resource* a_src, std::uint32_t a_srcSub) noexcept
 		{
-			const auto context = RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().context;
+			if (!a_dst || !a_src || ::GetCurrentThreadId() != g_mainThreadId.load(std::memory_order_relaxed)) {
+				return false;
+			}
+			const auto renderer = RE::BSGraphics::Renderer::GetSingleton();
+			const auto context = renderer ? renderer->GetRuntimeData().context : nullptr;
+			if (!context) {
+				return false;
+			}
 			REX::W32::ID3D11RenderTargetView* rtvs[8]{};
 			REX::W32::ID3D11DepthStencilView* dsv = nullptr;
 			context->OMGetRenderTargets(8, rtvs, &dsv);
@@ -356,6 +395,7 @@ namespace LightShadowCache
 			if (dsv) {
 				dsv->Release();
 			}
+			return true;
 		}
 
 		// Das aktive Schattenlicht zur Kamera samt Kartenindex (Main-Thread)
@@ -384,7 +424,11 @@ namespace LightShadowCache
 		// Gebundener Tiefenpuffer: Textur (nicht besessen, lebt in der Engine) und Unterressource der gebundenen Ebene
 		REX::W32::ID3D11Texture2D* BoundDepth(std::uint32_t& a_sub) noexcept
 		{
-			const auto                        context = RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().context;
+			const auto renderer = RE::BSGraphics::Renderer::GetSingleton();
+			const auto context = renderer ? renderer->GetRuntimeData().context : nullptr;
+			if (!context) {
+				return nullptr;
+			}
 			REX::W32::ID3D11RenderTargetView* rtvs[1]{};
 			REX::W32::ID3D11DepthStencilView* dsv = nullptr;
 			context->OMGetRenderTargets(1, rtvs, &dsv);
@@ -437,7 +481,11 @@ namespace LightShadowCache
 		BoundTarget ReadBound() noexcept
 		{
 			BoundTarget b;
-			const auto  context = RE::BSGraphics::Renderer::GetSingleton()->GetRuntimeData().context;
+			const auto renderer = RE::BSGraphics::Renderer::GetSingleton();
+			const auto context = renderer ? renderer->GetRuntimeData().context : nullptr;
+			if (!context) {
+				return b;
+			}
 			REX::W32::ID3D11RenderTargetView* rtvs[1]{};
 			REX::W32::ID3D11DepthStencilView* dsv = nullptr;
 			context->OMGetRenderTargets(1, rtvs, &dsv);
@@ -517,9 +565,16 @@ namespace LightShadowCache
 
 			static void thunk(RE::NiCamera* a_camera, void* a_accumulator, std::uint32_t a_flags)
 			{
-				ShadowCulling::SetInShadowMapDraw(true);  // Filter kleiner Figurenteile (ShadowCulling)
+				ZoneScopedN("Schattenkarte zeichnen");  // Licht-Cache, Fernschatten-Cache, Fackelschatten, Figurenteile
+				// Filter beim Draw (ShadowCulling): kleine Figurenteile, Fackelschatten - dafuer die Kamera der Karte und ob
+				// dieser Cache sie verwaltet (dann entscheidet er ueber Unbewegliches)
+				const LightState* l = a_camera ? FindByCamera(a_camera) : nullptr;
+				const auto        mode = l ? static_cast<Mode>(l->mode.load(std::memory_order_relaxed)) : Mode::kNormal;
+				ShadowCulling::SetShadowMapContext(a_camera, mode == Mode::kBuild || mode == Mode::kCached || mode == Mode::kWait);
+				ShadowCulling::SetInShadowMapDraw(true);
 				Draw(a_camera, a_accumulator, a_flags);
 				ShadowCulling::SetInShadowMapDraw(false);
+				ShadowCulling::SetShadowMapContext(nullptr, false);
 			}
 
 			static void Draw(RE::NiCamera* a_camera, void* a_accumulator, std::uint32_t a_flags)
@@ -536,6 +591,12 @@ namespace LightShadowCache
 					ShadowCulling::FarEndDraw();
 					return;
 				}
+				if (l && ::GetCurrentThreadId() != g_mainThreadId.load(std::memory_order_relaxed)) {
+					// Nie Kopien oder Cache-Zustaende auf einem fremden Render-Thread anfassen.
+					func(a_camera, a_accumulator, a_flags);
+					InvalidateCache(*l);
+					return;
+				}
 				if (l) {
 					NoteSlice(l);  // auch normal gezeichnete verwaltete Lichter: ihre Karte koennte ueberschrieben werden
 				}
@@ -546,23 +607,29 @@ namespace LightShadowCache
 				}
 				if (g_stalled.load(std::memory_order_relaxed)) {
 					func(a_camera, a_accumulator, a_flags);  // Pause: alles wurde normal aufgenommen
-					l->valid = false;                        // nach dem Fortsetzen neu aufbauen
+					InvalidateCache(*l);                        // nach dem Fortsetzen neu aufbauen
 					return;
 				}
 				std::uint32_t idx = 0;
 				const auto    light = FindActiveLight(a_camera, idx);
 				if (!light || light != l->light.load(std::memory_order_relaxed)) {
 					func(a_camera, a_accumulator, a_flags);
-					l->valid = false;
+					InvalidateCache(*l);
 					++g_win.buildFailed;
 					return;
 				}
 				if (l->unsupported) {
 					func(a_camera, a_accumulator, a_flags);
-					l->valid = false;
+					InvalidateCache(*l);
 					return;
 				}
 				const auto& descs = light->GetRuntimeData().shadowmapDescriptors;
+				if (idx >= descs.size() || descs[idx].camera.get() != a_camera) {
+					func(a_camera, a_accumulator, a_flags);
+					InvalidateCache(*l);
+					++g_win.buildFailed;
+					return;
+				}
 				// Ziel = der gerade gebundene Tiefenpuffer (nicht der Deskriptor: bei Fackeln steht in der 2. Halbkugel eine
 				// veraltete Ebene, gezeichnet wird in die untere Haelfte der Ebene der 1. Halbkugel - Messung 1.0.26)
 				std::uint32_t sub = 0;
@@ -573,10 +640,23 @@ namespace LightShadowCache
 				} else if (target != l->boundTex || sub != l->boundSub) {
 					l->unsupported = true;  // Karten eines Lichts in verschiedenen Ebenen
 				}
+				std::uint32_t expectedSub = 0;
+				const auto    expected = TargetTexture(descs[idx], expectedSub);
+				const bool    descriptorMatch = expected && target == expected && sub == expectedSub;
+				// Bei parabolischen Lichtern ist der Deskriptor der zweiten Halbkugel bekanntlich veraltet;
+				// sie zeichnet in dieselbe Ebene wie Karte 0. Alle anderen Karten muessen exakt passen.
+				const bool sharedParabolic = idx > 0 && target == l->boundTex && sub == l->boundSub &&
+					const_cast<RE::BSShadowLight*>(light)->GetIsParabolicLight();
+				if (!target || (!descriptorMatch && !sharedParabolic)) {
+					func(a_camera, a_accumulator, a_flags);
+					InvalidateCache(*l);
+					++g_win.buildFailed;
+					return;
+				}
 				bool recreated = false;
 				if (!target || l->unsupported || !EnsureCacheTexture(*l, target, recreated)) {
 					func(a_camera, a_accumulator, a_flags);
-					l->valid = false;
+					InvalidateCache(*l);
 					++g_win.buildFailed;
 					return;
 				}
@@ -587,7 +667,7 @@ namespace LightShadowCache
 					// Cache passt nicht zur aktuellen Projektion (Licht gewandert, Radius geaendert, Kopie neu angelegt):
 					// normal zeichnen und neu aufbauen
 					func(a_camera, a_accumulator, a_flags);
-					l->valid = false;
+					InvalidateCache(*l);
 					++g_win.lightMoved;
 					return;
 				}
@@ -597,16 +677,29 @@ namespace LightShadowCache
 				}
 				if (mode == Mode::kWait) {
 					func(a_camera, a_accumulator, a_flags);  // normal, alles
+					if (idx < kMaxCams) {
+						l->drawnMask |= 1u << idx;
+					}
 					if (idx + 1 == descs.size()) {
-						CopyUnbound(g_prevTex, 0, target, sub);  // vollstaendige Karte fuer den Aufbau-Frame sichern
-						l->prebuilt = true;
+						const auto mapCount = static_cast<std::uint32_t>(descs.size());
+						const bool complete = mapCount > 0 && mapCount <= kMaxCams && l->drawnMask == ((1u << mapCount) - 1);
+						// Vollstaendige Karte nur nach allen Karten und erfolgreicher Kopie fuer den Aufbau-Frame sichern.
+						l->prebuilt = complete && CopyUnbound(g_prevTex, 0, target, sub);
+						if (!l->prebuilt) {
+							InvalidateCache(*l);
+							++g_win.buildFailed;
+						}
 					}
 					return;
 				}
-				l->drawn = true;
-				if (mode == Mode::kCached && idx == 0) {
-					CopyUnbound(target, sub, l->tex, 0);  // unbewegliche Schatten aller Karten zurueck (nach dem Leeren)
+				if (mode == Mode::kCached && idx == 0 && !CopyUnbound(target, sub, l->tex, 0)) {
+					// Keine Rückkopie -> nicht mit gefiltertem Draw beginnen.
+					func(a_camera, a_accumulator, a_flags);
+					InvalidateCache(*l);
+					++g_win.buildFailed;
+					return;
 				}
+				l->drawn = true;
 				g_curLight = l;
 				g_curMode = mode;
 				g_curSetups = g_curPasses = 0;
@@ -618,14 +711,25 @@ namespace LightShadowCache
 						l->uncovered = true;  // eine Figur koennte im Cache gelandet sein
 					}
 				}
-				if (mode == Mode::kBuild) {
-					if (idx + 1 == descs.size()) {
-						CopyUnbound(l->tex, 0, target, sub);      // nach der letzten Karte: nur Unbewegliche sichern
-						if (DebugMode() != 2) {
-							CopyUnbound(target, sub, g_prevTex, 0);  // sichtbar bleibt die vollstaendige Karte des Vorframes
+				if (mode == Mode::kBuild && idx + 1 == descs.size()) {
+					if (idx >= kMaxCams) {
+						InvalidateCache(*l);
+						++g_win.buildFailed;
+					} else {
+						const auto mapCount = static_cast<std::uint32_t>(descs.size());
+						const auto completedMask = l->drawnMask | (1u << idx);
+						const bool complete = mapCount > 0 && mapCount <= kMaxCams && completedMask == ((1u << mapCount) - 1);
+						const bool saved = CopyUnbound(l->tex, 0, target, sub);       // nach der letzten Karte: nur Unbewegliche sichern
+						const bool restored = DebugMode() == 2 || CopyUnbound(target, sub, g_prevTex, 0);  // Vorframe sichtbar halten
+						l->built = complete && saved && restored;
+						if (!l->built) {
+							InvalidateCache(*l);
+							++g_win.buildFailed;
 						}
-						l->built = true;
 					}
+				}
+				if (idx < kMaxCams) {
+					l->drawnMask |= 1u << idx;
 				}
 			}
 			static inline REL::Relocation<decltype(thunk)> func;
@@ -649,6 +753,8 @@ namespace LightShadowCache
 		Features::Report("Shadow cache for static lights", "Schatten fester Lichter zwischenspeichern", true);
 		logger::info("Hook installed: shadow map draw (ID 107604+0x167) - shadow cache for static lights");
 	}
+
+	bool DrawFilterInstalled() noexcept { return g_drawFilter; }
 
 	bool DrawFilterReady() noexcept
 	{
@@ -701,7 +807,7 @@ namespace LightShadowCache
 				if (dynamic || l->promoted.contains(&geom)) {
 					return true;  // Aufbau-Frame: nur Unbewegliche in die Karte
 				}
-				l->statics.try_emplace(&geom, LightState::Entry{ geom.world, 0 });
+				l->statics.try_emplace(&geom, GeometryEntry(geom));
 				return false;
 			}
 			// Cache-Frame
@@ -730,6 +836,12 @@ namespace LightShadowCache
 				if (diag) {
 					g_drawnExtra.fetch_add(1, std::memory_order_relaxed);
 				}
+				return false;
+			}
+			if (!SameGeometryIdentity(it->second, geom)) {
+				// Die Adresse wurde wiederverwendet: alter Cache-Eintrag gehoert nicht mehr zu diesem Mesh.
+				l->broken = true;
+				l->extras.insert(&geom);
 				return false;
 			}
 			const auto frame = g_frame.load(std::memory_order_relaxed);
@@ -764,7 +876,7 @@ namespace LightShadowCache
 		g_presentsSinceFrame = 0;
 		g_stalled.store(false, std::memory_order_relaxed);  // bis 1.0.60 erst beim naechsten Present zurueckgesetzt
 		g_sliceUseCount = 0;
-		const bool enabled = g_drawFilter && Config::lightShadowCache.enabled && Config::masterEnabled.load(std::memory_order_relaxed);
+		const bool enabled = g_drawFilter && Config::lightShadowCache.enabled && Config::masterEnabled.load(std::memory_order_relaxed) && !Occlusion::BottledBlocksLightCache();
 
 		// 1. letzten Frame auswerten
 		for (auto& l : g_lights) {
@@ -778,7 +890,8 @@ namespace LightShadowCache
 			if ((mode == Mode::kBuild || mode == Mode::kCached) && l.drawn) {
 				std::scoped_lock lock(l.lock);
 				if (mode == Mode::kBuild) {
-					l.valid = l.built && !l.statics.empty() && !l.unsupported && !l.uncovered;
+					const std::uint32_t allMaps = l.camCount > 0 && l.camCount <= kMaxCams ? (1u << l.camCount) - 1 : 0;
+					l.valid = l.built && allMaps != 0 && l.drawnMask == allMaps && !l.statics.empty() && !l.unsupported && !l.uncovered;
 					if (l.valid) {
 						l.failCount = 0;
 					} else {
@@ -806,6 +919,7 @@ namespace LightShadowCache
 				l.matched = 0;
 			}
 			l.drawn = false;
+			l.drawnMask = 0;
 			l.built = false;
 			l.uncovered = false;
 		}
@@ -831,6 +945,8 @@ namespace LightShadowCache
 							slot.stableFrames = 0;
 							slot.failCount = slot.retryAt = 0;
 							slot.valid = slot.unsupported = false;
+							slot.built = slot.drawn = false;
+							slot.drawnMask = 0;
 							slot.light.store(light, std::memory_order_relaxed);
 							l = &slot;
 							break;
@@ -866,7 +982,7 @@ namespace LightShadowCache
 						++g_win.lightMoved;
 					}
 					l->stableFrames = 0;
-					l->valid = false;
+					InvalidateCache(*l);
 				} else {
 					++l->stableFrames;
 				}

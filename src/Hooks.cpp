@@ -1,10 +1,13 @@
 #include "Hooks.h"
+#include "VfuncHook.h"
 #include "Occlusion.h"
 
 #include "Config.h"
 #include "GpuTimer.h"
+#include "RenderLock.h"
 
 #include "InstancingAnalysis.h"
+#include "LightGather.h"
 #include "LightShadowCache.h"
 #include "ShadowCulling.h"
 #include "Stats.h"
@@ -83,7 +86,7 @@ namespace Hooks
 		void WriteVfunc(REL::VariantID a_vtable, std::size_t a_index, const char* a_name)
 		{
 			REL::Relocation<std::uintptr_t> vtbl{ a_vtable };
-			T::func = vtbl.write_vfunc(a_index, T::thunk);
+			VfuncHook::Write(vtbl, a_index, T::thunk, T::func);
 			logger::info("Hook installed: {} (vfunc 0x{:X})", a_name, a_index);
 		}
 
@@ -125,6 +128,24 @@ namespace Hooks
 			static inline REL::Relocation<decltype(thunk)> func;
 		};
 
+#if !defined(SPS_TEXTURES_ONLY) && !defined(SPS_VR)
+		// Die Papyrus-Hooks messen nur Zeiten fuer das Analyse-Protokoll. Ohne Analyse bleiben sie weg: andere Mods, die
+		// IVirtualMachine::Update selbst hooken (Script Latency Fix NG), vertragen keinen zweiten Hook (Nexus 13.12.2026).
+		// Erst beim Einschalten der Analyse setzen - aus PlayerUpdate, also auf dem Main-Thread, der die VM auch aktualisiert.
+		void InstallVMHooksOnce()
+		{
+			static bool installed = false;
+			if (installed) {
+				return;
+			}
+			installed = true;
+			const auto& vmVtbl = RE::VTABLE_BSScript__Internal__VirtualMachine[0];
+			WriteVfunc<VMUpdate>(vmVtbl, 0x04, "VirtualMachine::Update");
+			WriteVfunc<VMUpdateTasklets>(vmVtbl, 0x05, "VirtualMachine::UpdateTasklets");
+			WriteVfunc<VMSetOverstressed>(vmVtbl, 0x06, "VirtualMachine::SetOverstressed");
+		}
+#endif
+
 		// Actor::Update (AD) auf PlayerCharacter - einmal pro Spiel-Frame -> Frame-Grenze
 		struct PlayerUpdate
 		{
@@ -132,14 +153,23 @@ namespace Hooks
 			{
 				FrameMark;
 				Stats::OnFrame();
-#ifdef SPS_VR
+#if defined(SPS_TEXTURES_ONLY)
+				// Textur-Build: nur Einstellungen und Textur-Streaming je Frame
+				Config::ReloadIfChanged();
+				TextureStream::OnFrame();
+#elif defined(SPS_VR)
 				// VR-Build: Textur-Streaming + Schatten-Culling einzelner Meshes (ruft ReloadIfChanged und TextureStream::OnFrame)
 				ShadowCulling::OnFrame();
 #else
+				if (Config::analysis.load(std::memory_order_relaxed)) {
+					InstallVMHooksOnce();
+				}
 				ShadowCulling::OnFrame();
 				InstancingAnalysis::OnFrame();
 				ReportEngineWaits();
 				if (const auto renderer = RE::BSGraphics::Renderer::GetSingleton()) {
+					// Queries am Immediate Context ausserhalb der Engine-Draws - nur mit freier Render-Sperre (nie warten)
+					if (const TryRenderLock renderLock; renderLock)
 					GpuTimer::FrameBoundary(renderer->GetRuntimeData().forwarder, renderer->GetRuntimeData().context, Config::analysis.load(std::memory_order_relaxed));
 				}
 #endif
@@ -181,8 +211,10 @@ namespace Hooks
 					Config::ReloadIfIdle();
 					return func(a_swapChain, a_syncInterval, a_flags);
 				}
+#ifndef SPS_TEXTURES_ONLY
 				LightShadowCache::OnPresent();
 				Occlusion::OnPresent();
+#endif
 				Config::ReloadIfIdle();
 				Stats::ScopedTimer timer{ Stats::Zone::PresentWait };
 				return func(a_swapChain, a_syncInterval, a_flags);
@@ -192,7 +224,9 @@ namespace Hooks
 
 		class EventSink :
 			public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
-			public RE::BSTEventSink<RE::MenuOpenCloseEvent>
+			public RE::BSTEventSink<RE::MenuOpenCloseEvent>,
+			public RE::BSTEventSink<RE::TESActivateEvent>,
+			public RE::BSTEventSink<RE::TESOpenCloseEvent>
 		{
 		public:
 			static EventSink* GetSingleton()
@@ -204,9 +238,34 @@ namespace Hooks
 			RE::BSEventNotifyControl ProcessEvent(const RE::TESCellFullyLoadedEvent* a_event, RE::BSTEventSource<RE::TESCellFullyLoadedEvent>*) override
 			{
 				Stats::OnCellLoaded();
+				LightGather::Reset();
 				if (TracyIsConnected && a_event && a_event->cell) {
 					const auto msg = std::format("Cell geladen: {}", a_event->cell->GetFormEditorID());
 					TracyMessageC(msg.data(), msg.size(), 0x40A0FF);
+				}
+				return RE::BSEventNotifyControl::kContinue;
+			}
+
+			// Tueren fuer "Verdeckte Objekte weglassen": beim Aktivieren beginnt die Drehung (ca. 1-2 s), Oeffnen/Schliessen
+			// meldet ihr Ende
+			static bool IsDoor(const RE::TESObjectREFR* a_ref) noexcept
+			{
+				const auto base = a_ref ? a_ref->GetBaseObject() : nullptr;
+				return base && base->GetFormType() == RE::FormType::Door;
+			}
+
+			RE::BSEventNotifyControl ProcessEvent(const RE::TESActivateEvent* a_event, RE::BSTEventSource<RE::TESActivateEvent>*) override
+			{
+				if (a_event && IsDoor(a_event->objectActivated.get())) {
+					Occlusion::NoteDoorMoving(a_event->objectActivated.get(), 3.0f);
+				}
+				return RE::BSEventNotifyControl::kContinue;
+			}
+
+			RE::BSEventNotifyControl ProcessEvent(const RE::TESOpenCloseEvent* a_event, RE::BSTEventSource<RE::TESOpenCloseEvent>*) override
+			{
+				if (a_event && IsDoor(a_event->ref.get())) {
+					Occlusion::NoteDoorMoving(a_event->ref.get(), 0.5f);
 				}
 				return RE::BSEventNotifyControl::kContinue;
 			}
@@ -218,6 +277,7 @@ namespace Hooks
 				if (a_event && a_event->opening && (a_event->menuName == RE::MainMenu::MENU_NAME || a_event->menuName == RE::LoadingMenu::MENU_NAME)) {
 					TextureStream::Reset(a_event->menuName == RE::MainMenu::MENU_NAME ? "main menu" : "loading screen");
 					LightShadowCache::Reset();
+					LightGather::Reset();
 					ShadowCulling::ResetWorld();
 					Occlusion::Reset();
 				}
@@ -251,16 +311,16 @@ namespace Hooks
 
 	void Install()
 	{
-#ifdef SPS_VR
+#if defined(SPS_TEXTURES_ONLY)
+		// Textur-Build: nur der Frame-Takt (keine Papyrus-/NPC-Zeitmessung)
+		WriteVfunc<PlayerUpdate>(RE::VTABLE_PlayerCharacter[0], 0xAD, "PlayerCharacter::Update");
+#elif defined(SPS_VR)
 		// Skyrim VR 1.4.15: Actor::Update liegt zwei vtable-Plaetze weiter (0xAF statt 0xAD) - offline gegen den
 		// Spielcode geprueft (gleicher Code wie SE 1.5.97). Nur der Frame-Takt, keine Statistik-Hooks.
 		WriteVfunc<PlayerUpdate>(RE::VTABLE_PlayerCharacter[0], 0xAF, "PlayerCharacter::Update (VR)");
 #else
-		const auto& vmVtbl = RE::VTABLE_BSScript__Internal__VirtualMachine[0];
-		WriteVfunc<VMUpdate>(vmVtbl, 0x04, "VirtualMachine::Update");
-		WriteVfunc<VMUpdateTasklets>(vmVtbl, 0x05, "VirtualMachine::UpdateTasklets");
-		WriteVfunc<VMSetOverstressed>(vmVtbl, 0x06, "VirtualMachine::SetOverstressed");
-
+		// Papyrus-Hooks (VM Update/Tasklets/Overstressed) erst mit eingeschalteter Analyse, siehe InstallVMHooksOnce
+		logger::info("Papyrus VM hooks not installed (only with analysis logging)");
 		WriteVfunc<PlayerUpdate>(RE::VTABLE_PlayerCharacter[0], 0xAD, "PlayerCharacter::Update");
 		WriteVfunc<CharacterUpdate>(RE::VTABLE_Character[0], 0xAD, "Character::Update");
 #endif
@@ -270,6 +330,8 @@ namespace Hooks
 	{
 		if (const auto holder = RE::ScriptEventSourceHolder::GetSingleton()) {
 			holder->AddEventSink<RE::TESCellFullyLoadedEvent>(EventSink::GetSingleton());
+			holder->AddEventSink<RE::TESActivateEvent>(EventSink::GetSingleton());
+			holder->AddEventSink<RE::TESOpenCloseEvent>(EventSink::GetSingleton());
 		}
 		if (const auto ui = RE::UI::GetSingleton()) {
 			ui->AddEventSink<RE::MenuOpenCloseEvent>(EventSink::GetSingleton());
@@ -279,7 +341,7 @@ namespace Hooks
 		if (const auto renderer = RE::BSGraphics::Renderer::GetSingleton()) {
 			if (const auto swapChain = renderer->GetRuntimeData().renderWindows[0].swapChain) {
 				REL::Relocation<std::uintptr_t> vtbl{ *reinterpret_cast<std::uintptr_t*>(swapChain) };
-				Present::func = vtbl.write_vfunc(8, Present::thunk);
+				VfuncHook::Write(vtbl, 8, Present::thunk, Present::func);
 				logger::info("Hook installed: IDXGISwapChain::Present (vfunc 8) - wait time");
 			}
 		}

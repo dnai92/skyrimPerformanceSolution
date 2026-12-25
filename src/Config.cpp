@@ -1,4 +1,5 @@
 #include "Config.h"
+#include "ShadowCulling.h"
 #include "EngineTimers.h"
 
 #include "TextureStream.h"
@@ -11,10 +12,15 @@ namespace Config
 	{
 		constexpr auto kPath = L"Data/SKSE/Plugins/SPS.ini";            // Vorgaben (Mod-Paket, von Vortex verwaltet)
 		constexpr auto kUserPath = L"Data/SKSE/Plugins/SPS_User.ini";   // Menue-Einstellungen (vom Plugin geschrieben)
+		constexpr auto kRetryDelay = 10s;                              // keine wiederholten Dateizugriffe pro Frame
 
 		std::filesystem::file_time_type g_lastWrite{};
 		std::filesystem::file_time_type g_lastWriteUser{};
 		std::chrono::steady_clock::time_point g_lastCheck{};
+		std::chrono::steady_clock::time_point g_resetRetry{};
+		std::chrono::steady_clock::time_point g_saveRetry{};
+		bool                                g_resetWarning = false;
+		bool                                g_saveWarning = false;
 		std::atomic<bool> g_dirty{ false };
 		std::atomic<bool> g_reset{ false };
 
@@ -25,41 +31,64 @@ namespace Config
 			return ec ? std::filesystem::file_time_type{} : t;
 		}
 
-		// Nur die im Menue einstellbaren Werte; alles andere kommt weiter aus SPS.ini
-		bool SaveUser()
+		// Eingebaute Standardwerte, vor dem ersten Laden festgehalten: Vergleichsgrundlage fuer Schluessel, die in SPS.ini
+		// fehlen (SPS.ini geloescht, beschaedigt oder aelter als die DLL). Ohne sie schrieb das Speichern dann alle Werte fest
+		// in SPS_User.ini und alte Standards blieben wieder haengen (Review 1.0.69).
+		CSimpleIniA g_compiled;
+		bool        g_haveCompiled = false;
+
+		// Nur die im Menue einstellbaren Werte; alles andere kommt weiter aus SPS.ini. a_capture: alle Werte dort hinein
+		// schreiben (eingebaute Standards festhalten), keine Datei.
+		bool SaveUser(CSimpleIniA* a_capture = nullptr)
 		{
-			CSimpleIniA ini;
-			ini.SetUnicode();
+			CSimpleIniA file;
+			file.SetUnicode();
+			CSimpleIniA& ini = a_capture ? *a_capture : file;
 			// Vorhandene Datei als Grundlage: von Hand eingetragene Schluessel, die das Menue nicht kennt, bleiben erhalten
 			// (bis 1.0.57 wurde die Datei aus der festen Liste neu gebaut und alles andere ging verloren)
-			ini.LoadFile(kUserPath);
+			if (!a_capture) {
+				ini.LoadFile(kUserPath);
+			}
 			// Nur Abweichungen von SPS.ini speichern - sonst ueberdecken alte Vorgaben spaeter geaenderte Standards
-			// (so blieben bPointLights=true und fMinDistance=2500 aus alten Versionen haengen).
+			// (so blieben bPointLights=true und fMinDistance=2500 aus alten Versionen haengen). Fehlt ein Schluessel in
+			// SPS.ini, gilt der eingebaute Standard.
 			CSimpleIniA base;
 			base.SetUnicode();
-			const bool haveBase = base.LoadFile(kPath) >= 0;
+			const bool haveBase = !a_capture && base.LoadFile(kPath) >= 0;
+			const auto ref = [&](const char* s, const char* k) -> const CSimpleIniA* {
+				if (a_capture) {
+					return nullptr;
+				}
+				if (haveBase && base.GetValue(s, k)) {
+					return &base;
+				}
+				return g_haveCompiled && g_compiled.GetValue(s, k) ? &g_compiled : nullptr;
+			};
 			const auto b = [&](const char* s, const char* k, bool v) {
-				if (!haveBase || !base.GetValue(s, k) || base.GetBoolValue(s, k, v) != v) {
+				const auto r = ref(s, k);
+				if (!r || r->GetBoolValue(s, k, v) != v) {
 					ini.SetBoolValue(s, k, v);
 				} else {
 					ini.Delete(s, k, true);  // wieder Standard
 				}
 			};
 			const auto f = [&](const char* s, const char* k, float v) {
-				if (!haveBase || !base.GetValue(s, k) || std::abs(base.GetDoubleValue(s, k, v) - v) > 1e-4 * std::max(1.0, std::abs(double(v)))) {
+				const auto r = ref(s, k);
+				if (!r || std::abs(r->GetDoubleValue(s, k, v) - v) > 1e-4 * std::max(1.0, std::abs(double(v)))) {
 					ini.SetDoubleValue(s, k, v, nullptr, true);
 				} else {
 					ini.Delete(s, k, true);
 				}
 			};
-			{
-				const long key = static_cast<long>(toggleKey.load());
-				if (!haveBase || !base.GetValue("General", "iToggleKey") || base.GetLongValue("General", "iToggleKey", key) != key) {
-					ini.SetLongValue("General", "iToggleKey", key);
+			const auto l = [&](const char* s, const char* k, long v) {
+				const auto r = ref(s, k);
+				if (!r || r->GetLongValue(s, k, v) != v) {
+					ini.SetLongValue(s, k, v);
 				} else {
-					ini.Delete("General", "iToggleKey", true);
+					ini.Delete(s, k, true);
 				}
-			}
+			};
+			l("General", "iToggleKey", static_cast<long>(toggleKey.load()));
 			const auto rule = [&](const char* s, const CullRule& r) {
 				b(s, "bEnabled", r.enabled);
 				f(s, "fMinDistance", r.minDistance);
@@ -87,6 +116,7 @@ namespace Config
 			b("TextureStream", "bEnabled", textureStream.enabled);
 			b("TextureStream", "bAnalysis", textureStream.analysis);
 			b("TextureStream", "bLoadReduced", textureStream.loadReduced);
+			b("TextureStream", "bAllowWithTextureDownscaler", textureStream.allowWithDownscaler);
 			b("TextureStream", "bBudgetMode", textureStream.budgetMode);
 			f("TextureStream", "fReserveMB", textureStream.reserveMB);
 			b("TextureStream", "bRefill", textureStream.refill);
@@ -97,7 +127,9 @@ namespace Config
 			f("TextureStream", "fMaxEdge", textureStream.maxEdge);
 			b("TextureStream", "bStreamClothing", textureStream.streamClothing);
 			b("LightShadowCache", "bEnabled", lightShadowCache.enabled);
+			b("LightShadowCache", "bAllowWithBottledShaders", lightShadowCache.allowWithBottled);
 			b("FarShadowCache", "bEnabled", farShadowCache.enabled);
+			b("FarShadowCache", "bAllowWithBottledShaders", farShadowCache.allowWithBottled);
 			b("Occlusion", "bCull", occlusionCull.load());
 			f("Occlusion", "fPauseTurnDeg", occlTurnDeg.load());
 			f("Occlusion", "fPauseMove", occlMoveUnits.load());
@@ -106,20 +138,18 @@ namespace Config
 			f("Occlusion", "iHiddenInARow", static_cast<float>(occlStreak.load()));
 			f("Occlusion", "iMaxTiles", static_cast<float>(occlMaxTiles.load()));
 			b("Occlusion", "bNeverCharacters", occlSkipSkinned.load());
+			b("Occlusion", "bReproject", occlReproject.load());
+			b("Occlusion", "bAllowWithBottledHiZ", occlAllowWithBottled.load());
 			b("TextureStream", "bStreamCharacters", textureStream.streamCharacters);
-			{
-				const long mask = static_cast<long>(::TextureStream::GetDebugInclude());
-				if (!haveBase || !base.GetValue("TextureStream", "iIncludeExcluded") || base.GetLongValue("TextureStream", "iIncludeExcluded", mask) != mask) {
-					ini.SetLongValue("TextureStream", "iIncludeExcluded", mask);
-				} else {
-					ini.Delete("TextureStream", "iIncludeExcluded", true);
-				}
-			}
+			l("TextureStream", "iIncludeExcluded", static_cast<long>(::TextureStream::GetDebugInclude()));
 			b("SubtreePruning", "bSun", subtreePruning.sun);
 			b("SubtreePruning", "bPrecipitation", subtreePruning.precip);
 			f("LightGatherThrottle", "fMinMove", lightGather.minMove);
 			f("LightGatherThrottle", "fMinRadiusChange", lightGather.minRadiusChange);
 			f("LightGatherThrottle", "fMaxAgeMs", lightGather.maxAgeMs);
+			if (a_capture) {
+				return true;
+			}
 			// Entfernte Funktionen nicht mitschleppen (Kaskaden-Cache 1.0.59, Animations-Drossel/Vorpass-Messung 1.0.60)
 			ini.Delete("ShadowCascadeCache", nullptr, true);
 			ini.Delete("AnimThrottle", nullptr, true);
@@ -134,8 +164,7 @@ namespace Config
 			// jedes Mal 10-50 ms auf
 			const std::wstring tmp = std::wstring(kUserPath) + L".tmp";
 			if (ini.SaveFile(tmp.c_str()) < 0 || !MoveFileExW(tmp.c_str(), kUserPath, MOVEFILE_REPLACE_EXISTING)) {
-				logger::warn("Menu settings could not be saved to SPS_User.ini (write protected?)");
-				return false;
+				return false;  // Der Aufrufer protokolliert den Fehler mit Backoff nur einmal.
 			}
 			g_lastWriteUser = LastWrite(kUserPath);  // eigene Aenderung nicht erneut laden
 			return true;
@@ -156,6 +185,16 @@ namespace Config
 
 	namespace
 	{
+		std::atomic<std::chrono::steady_clock::rep> g_lastMenuFrameTicks{ 0 };
+	}
+
+	void NoteMenuFrame() noexcept
+	{
+		g_lastMenuFrameTicks.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+	}
+
+	namespace
+	{
 		std::atomic<std::chrono::steady_clock::rep> g_lastCallTicks{ 0 };
 	}
 
@@ -164,6 +203,19 @@ namespace Config
 		// Hauptmenue und Ladebildschirme praesentieren aus einem eigenen Thread (Test 1.0.61) - Speichern/Laden darf von
 		// dort kommen (Menue-Aenderungen im Hauptmenue), aber nie gleichzeitig mit dem Main-Thread
 		std::mutex g_reloadLock;
+
+		std::atomic<std::shared_ptr<const std::string>>& ExcludeSlot()
+		{
+			static std::atomic<std::shared_ptr<const std::string>> slot{
+				std::make_shared<const std::string>(textureStream.exclude)
+			};
+			return slot;
+		}
+	}
+
+	std::shared_ptr<const std::string> ExcludeSnapshot()
+	{
+		return ExcludeSlot().load(std::memory_order_acquire);
 	}
 
 	void ReloadIfIdle()
@@ -187,29 +239,81 @@ namespace Config
 			return;  // laeuft gerade im anderen Thread
 		}
 		try {
-		if (g_reset.exchange(false)) {
-			g_dirty.store(false);
-			std::error_code ec;
-			std::filesystem::remove(kUserPath, ec);
-			logger::info("Menu: SPS_User.ini deleted - defaults from SPS.ini");
-			Load();
-		}
-		const auto now = std::chrono::steady_clock::now();
-		if (now - g_lastCheck < 2s) {
-			return;
-		}
-		g_lastCheck = now;
-		// erst speichern, wenn seit 1 s nichts mehr geaendert wurde (Regler ziehen schrieb sonst alle 2 s die Datei)
-		const auto sinceDirty = now.time_since_epoch().count() - g_lastDirtyTicks.load(std::memory_order_relaxed);
-		if (g_dirty.load() && sinceDirty >= std::chrono::duration_cast<std::chrono::steady_clock::duration>(1s).count() && g_dirty.exchange(false)) {
-			if (SaveUser()) {
-				logger::info("Menu settings saved to SPS_User.ini");
+			const auto now = std::chrono::steady_clock::now();
+
+			if (g_reset.exchange(false)) {
+				if (now < g_resetRetry) {
+					g_reset.store(true);  // Reset bleibt angefragt, aber erst nach dem Backoff wieder versuchen
+				} else {
+					std::error_code ec;
+					std::filesystem::remove(kUserPath, ec);
+					if (ec) {
+						g_reset.store(true);
+						g_resetRetry = now + kRetryDelay;
+						if (!g_resetWarning) {
+							logger::warn("Menu: SPS_User.ini could not be deleted: {}", ec.message());
+							g_resetWarning = true;
+						}
+						// Nicht zurueckspringen: der normale INI-Reload muss auch bei einem Reset-Fehler weiterlaufen.
+					} else {
+						g_resetRetry = {};
+						g_resetWarning = false;
+						g_saveRetry = {};
+						g_saveWarning = false;
+						g_dirty.store(false);
+						logger::info("Menu: SPS_User.ini deleted - defaults from SPS.ini");
+						Load();
+					}
+				}
 			}
-		}
-		if (LastWrite(kPath) != g_lastWrite || LastWrite(kUserPath) != g_lastWriteUser) {
-			logger::info("SPS.ini / SPS_User.ini changed - reloading");
-			Load();
-		}
+
+			const bool resetPending = g_reset.load(std::memory_order_relaxed);
+			const bool saveDue = now >= g_saveRetry;
+			// Menue geschlossen (keine SPS-Seite mehr seit 0,3 s gezeichnet) und noch Ungespeichertes: sofort speichern,
+			// ohne auf den 2-s-Takt zu warten. Während Reset/Backoff bleibt der normale 2-s-Reload-Takt aktiv.
+			const auto menuFrame = g_lastMenuFrameTicks.load(std::memory_order_relaxed);
+			const bool menuClosed = menuFrame != 0 &&
+			                        now.time_since_epoch().count() - menuFrame >= std::chrono::duration_cast<std::chrono::steady_clock::duration>(300ms).count();
+			const bool immediateSave = menuClosed && g_dirty.load(std::memory_order_relaxed) && !resetPending && saveDue;
+			if (!immediateSave && now - g_lastCheck < 2s) {
+				return;
+			}
+			g_lastCheck = now;
+			// erst speichern, wenn seit 1 s nichts mehr geaendert wurde (Regler ziehen schrieb sonst alle 2 s die Datei) - oder
+			// sobald das Menue zu ist
+			const auto sinceDirty = now.time_since_epoch().count() - g_lastDirtyTicks.load(std::memory_order_relaxed);
+			if (!resetPending && saveDue && g_dirty.load(std::memory_order_relaxed) &&
+				(menuClosed || sinceDirty >= std::chrono::duration_cast<std::chrono::steady_clock::duration>(1s).count()) && g_dirty.exchange(false)) {
+				const auto saveFailed = [&](const char* a_detail) {
+					g_dirty.store(true);
+					g_saveRetry = now + kRetryDelay;
+					if (!g_saveWarning) {
+						if (a_detail) {
+							logger::warn("Menu settings could not be saved to SPS_User.ini (write protected?): {}", a_detail);
+						} else {
+							logger::warn("Menu settings could not be saved to SPS_User.ini (write protected?)");
+						}
+						g_saveWarning = true;
+					}
+				};
+				try {
+					if (SaveUser()) {
+						g_saveRetry = {};
+						g_saveWarning = false;
+						logger::info("Menu settings saved to SPS_User.ini");
+					} else {
+						saveFailed(nullptr);
+					}
+				} catch (const std::exception& e) {
+					saveFailed(e.what());
+				} catch (...) {
+					saveFailed(nullptr);
+				}
+			}
+			if (LastWrite(kPath) != g_lastWrite || LastWrite(kUserPath) != g_lastWriteUser) {
+				logger::info("SPS.ini / SPS_User.ini changed - reloading");
+				Load();
+			}
 		} catch (const std::exception& e) {
 			logger::error("Settings could not be saved/loaded: {}", e.what());  // laeuft im Spiel-Hook: nichts nach aussen werfen
 		} catch (...) {
@@ -219,6 +323,12 @@ namespace Config
 
 	void Load()
 	{
+		(void)ExcludeSlot();  // Snapshot vor moeglichen parallelen Lesern initialisieren
+		if (!g_haveCompiled) {
+			g_compiled.SetUnicode();
+			SaveUser(&g_compiled);  // eingebaute Standards, bevor SPS.ini sie ueberschreibt
+			g_haveCompiled = true;
+		}
 		// Umbenennung SkyrimPerf -> SPS (1.0.1): Menue-Einstellungen einmalig uebernehmen
 		{
 			static bool migrated = false;
@@ -269,7 +379,9 @@ namespace Config
 		occlStreak.store(static_cast<std::uint32_t>(std::clamp(ini.GetDoubleValue("Occlusion", "iHiddenInARow", occlStreak.load()), 1.0, 4.0) + 0.5), std::memory_order_relaxed);
 		occlMaxTiles.store(static_cast<std::uint32_t>(std::clamp(ini.GetDoubleValue("Occlusion", "iMaxTiles", occlMaxTiles.load()), 256.0, 36864.0) + 0.5), std::memory_order_relaxed);
 		occlSkipSkinned.store(ini.GetBoolValue("Occlusion", "bNeverCharacters", occlSkipSkinned.load()), std::memory_order_relaxed);
-		logger::info("Occlusion (beta): hiding {} | pause from {:.1f} deg / {:.0f} units | margin {:.1f} % + {:.0f} | hidden in {} images in a row | max {} tiles | characters {}", occlusionCull.load() ? "ON" : "OFF", occlTurnDeg.load(), occlMoveUnits.load(), occlMarginPct.load(), occlMarginUnits.load(), occlStreak.load(), occlMaxTiles.load(), occlSkipSkinned.load() ? "never" : "allowed");
+		occlReproject.store(ini.GetBoolValue("Occlusion", "bReproject", occlReproject.load()), std::memory_order_relaxed);
+		occlAllowWithBottled.store(ini.GetBoolValue("Occlusion", "bAllowWithBottledHiZ", occlAllowWithBottled.load()), std::memory_order_relaxed);
+		logger::info("Occlusion: hiding {} | reproject {} | pause from {:.1f} deg / {:.0f} units | margin {:.1f} % + {:.0f} | hidden in {} images in a row | max {} tiles | characters {}", occlusionCull.load() ? "ON" : "OFF", occlReproject.load() ? "on" : "off", occlTurnDeg.load(), occlMoveUnits.load(), occlMarginPct.load(), occlMarginUnits.load(), occlStreak.load(), occlMaxTiles.load(), occlSkipSkinned.load() ? "never" : "allowed");
 		toggleKey.store(static_cast<std::uint32_t>(ini.GetLongValue("General", "iToggleKey", toggleKey.load())), std::memory_order_relaxed);
 
 		const auto readRule = [&](const char* a_section, CullRule& a_rule) {
@@ -364,6 +476,7 @@ namespace Config
 		ts.enabled = ini.GetBoolValue("TextureStream", "bEnabled", ts.enabled);
 		ts.analysis = ini.GetBoolValue("TextureStream", "bAnalysis", ts.analysis);
 		ts.loadReduced = ini.GetBoolValue("TextureStream", "bLoadReduced", ts.loadReduced);
+		ts.allowWithDownscaler = ini.GetBoolValue("TextureStream", "bAllowWithTextureDownscaler", ts.allowWithDownscaler);
 		ts.budgetMode = ini.GetBoolValue("TextureStream", "bBudgetMode", ts.budgetMode);
 		ts.refill = ini.GetBoolValue("TextureStream", "bRefill", ts.refill);
 		ts.refillGapMB = std::clamp(static_cast<float>(ini.GetDoubleValue("TextureStream", "fRefillGapMB", ts.refillGapMB)), 256.0f, 4096.0f);
@@ -386,12 +499,22 @@ namespace Config
 		ts.safetyFactor = std::clamp(static_cast<float>(ini.GetDoubleValue("TextureStream", "fSafetyFactor", ts.safetyFactor)), 1.0f, 4.0f);
 		ts.minEdge = std::clamp(static_cast<float>(ini.GetDoubleValue("TextureStream", "fMinEdge", ts.minEdge)), 256.0f, 4096.0f);
 		ts.maxEdge = static_cast<float>(ini.GetDoubleValue("TextureStream", "fMaxEdge", ts.maxEdge));
-		// Nur die Menue-Stufen (1K/2K/4K/8K/unbegrenzt) - krumme Werte wirkten, das Menue zeigte aber "unbegrenzt"
-		if (ts.maxEdge != 0.0f && ts.maxEdge != 1024.0f && ts.maxEdge != 2048.0f && ts.maxEdge != 4096.0f && ts.maxEdge != 8192.0f) {
-			ts.maxEdge = ts.maxEdge < 1024.0f ? (ts.maxEdge > 0.0f ? 1024.0f : 0.0f) : ts.maxEdge < 2048.0f ? 1024.0f : ts.maxEdge < 4096.0f ? 2048.0f : ts.maxEdge < 8192.0f ? 4096.0f : 8192.0f;
+		// Nur die Menue-Stufen (256/512/1K/2K/4K/8K/unbegrenzt) - krumme Werte wirkten, das Menue zeigte aber "unbegrenzt".
+		// Auf die naechstkleinere Stufe (die Obergrenze wird nie ueberschritten), unter 256 auf 256.
+		if (ts.maxEdge > 0.0f) {
+			float snapped = 256.0f;
+			for (const float step : { 512.0f, 1024.0f, 2048.0f, 4096.0f, 8192.0f }) {
+				if (ts.maxEdge >= step) {
+					snapped = step;
+				}
+			}
+			ts.maxEdge = snapped;
+		} else {
+			ts.maxEdge = 0.0f;
 		}
 		ts.budgetMs = std::clamp(static_cast<float>(ini.GetDoubleValue("TextureStream", "fBudgetMs", ts.budgetMs)), 0.05f, 5.0f);
 		ts.exclude = ini.GetValue("TextureStream", "sExclude", ts.exclude.c_str());
+		ExcludeSlot().store(std::make_shared<const std::string>(ts.exclude), std::memory_order_release);
 		ts.streamClothing = ini.GetBoolValue("TextureStream", "bStreamClothing", ts.streamClothing);
 		ts.streamCharacters = ini.GetBoolValue("TextureStream", "bStreamCharacters", ts.streamCharacters);
 		::TextureStream::SetDebugInclude(static_cast<std::uint32_t>(ini.GetLongValue("TextureStream", "iIncludeExcluded", 0)) & 0x1F);
@@ -400,9 +523,13 @@ namespace Config
 
 		lightShadowCache.enabled = ini.GetBoolValue("LightShadowCache", "bEnabled", lightShadowCache.enabled);
 		lightShadowCache.debugMode = static_cast<float>(ini.GetDoubleValue("LightShadowCache", "iDebugMode", lightShadowCache.debugMode));
+		lightShadowCache.allowWithBottled = ini.GetBoolValue("LightShadowCache", "bAllowWithBottledShaders", lightShadowCache.allowWithBottled);
 		logger::info("LightShadowCache: {}", lightShadowCache.enabled ? "ON" : "OFF");
 		farShadowCache.enabled = ini.GetBoolValue("FarShadowCache", "bEnabled", farShadowCache.enabled);
-		logger::info("FarShadowCache (beta): {}", farShadowCache.enabled ? "ON" : "OFF");
+		farShadowCache.allowWithBottled = ini.GetBoolValue("FarShadowCache", "bAllowWithBottledShaders", farShadowCache.allowWithBottled);
+		farShadowCache.treeStillFrom = std::max(0.0f, static_cast<float>(ini.GetDoubleValue("FarShadowCache", "fTreesStillFrom", farShadowCache.treeStillFrom)));
+		::ShadowCulling::SetFarTreeStaticDistance(farShadowCache.treeStillFrom);
+		logger::info("FarShadowCache (optional): {} | trees still from {:.0f}", farShadowCache.enabled ? "ON" : "OFF", farShadowCache.treeStillFrom);
 
 		auto& sky = skylightingCulling;
 		sky.enabled = ini.GetBoolValue("SkylightingCulling", "bEnabled", sky.enabled);
